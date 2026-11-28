@@ -100,3 +100,17 @@ class ScalarTests(unittest.TestCase):
         ):
             with self.subTest(words=words), self.assertRaisesRegex(UnsupportedInstruction, reason):
                 lower(encode(*words))
+
+
+    def test_carry_chains_use_previous_scc_and_detect_overflow_without_wide_types(self):
+        shader = lower(encode(0x800081c1, 0x8200c180, 0x82808080, 0xbf810000))
+        self.assertEqual(shader, [
+            "uint sum0 = 0xffffffffu + 1u;", "uint scc = uint(sum0 < 0xffffffffu);", "uint s0 = sum0;",
+            "uint base1 = 0u + 0xffffffffu;", "uint with_carry1 = base1 + scc;",
+            "scc = uint(base1 < 0u || with_carry1 < base1);", "s0 = with_carry1;",
+            "uint base2 = 0u - 0u;", "uint with_carry2 = base2 - scc;",
+            "scc = uint(0u < 0u || base2 < scc);", "s0 = with_carry2;",
+        ])
+        for word in (0x82008181, 0x82808181):
+            with self.assertRaisesRegex(UnsupportedInstruction, "Uninitialized SCC"):
+                lower(encode(word, 0xbf810000))

@@ -20,12 +20,12 @@ from runtime.pages import PAGE_SIZE, PageMemory
 from runtime.xmem import PhysicalCalls
 from runtime.asset_files import AssetFiles
 from runtime.file_calls import ERROR_INVALID_HANDLE, ERROR_NOT_SUPPORTED, INVALID_HANDLE, FileCalls
-from runtime.fixture_pe import (STORAGE_FACTORY_IMPORT, make_file_fixture, make_fixture,
+from runtime.fixture_pe import (STORAGE_FACTORY_IMPORT, make_crt_fixture, make_file_fixture, make_fixture,
                                 make_static_tls_fixture, make_storage_fixture, make_thread_fixture,
-                                make_virtual_memory_fixture)
+                                make_unwind_fixture, make_virtual_memory_fixture)
 from runtime.guest import install_tls, patch_image, resolve_imports
-from runtime.native_exports import (CURRENT_PROCESS_SYMBOL, FILE_SYMBOLS, PHYSICAL_SYMBOLS,
-                                    THREAD_SYMBOLS, TIME_SYMBOLS, VMEM_QUERY_SYMBOL, VMEM_SYMBOLS,
+from runtime.native_exports import (CRT_SYMBOLS, CURRENT_PROCESS_SYMBOL, FILE_SYMBOLS, PHYSICAL_SYMBOLS,
+                                    THREAD_SYMBOLS, TIME_SYMBOLS, UNWIND_LOOKUP, VMEM_QUERY_SYMBOL, VMEM_SYMBOLS,
                                     WIN32_SYMBOLS, XMEM_SYMBOLS, win32_bindings)
 from runtime.native_image import EXECUTE, READ, WRITE, check_code_targets, load_fixture, page_permissions
 from runtime.pe_image import map_image
@@ -83,6 +83,10 @@ class NativeGateway(unittest.TestCase):
             ctypes.c_size_t, ctypes.c_size_t, HOST, FILE_HOST, *([ctypes.c_size_t] * 4),
         ]
         cls.library.riko_start_storage_fixture.restype = ctypes.c_uint32
+        cls.library.riko_start_crt_fixture.argtypes = [ctypes.c_size_t] * 8
+        cls.library.riko_start_crt_fixture.restype = ctypes.c_uint32
+        cls.library.riko_start_unwind_fixture.argtypes = [ctypes.c_size_t] * 7
+        cls.library.riko_start_unwind_fixture.restype = ctypes.c_uint32
 
     def run_fixture(self, corrupt=False, invalid_file=False, missing=False):
         expected = b"synthetic Scarlett storage"
@@ -494,6 +498,52 @@ class NativeGateway(unittest.TestCase):
                 self.assertEqual(commit_info, (committed, reserved, 4, 0, 4096, 0x1000, 4, 0x20000, 0))
                 self.assertEqual(ctypes.c_uint32.from_address(base + 0x237c).value, 48)
                 self.assertEqual(struct.unpack("<II", ctypes.string_at(base + 0x23e0, 8)), (48, 0))
+
+    def test_native_crt_walks_initializers_and_owns_heap(self):
+        for mode, result, mark in (("ok", 0, 7), ("failure", 23, 3), ("invalid", 22, 0), ("invalid-void", E_INVALIDARG, 3)):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "crt-test.exe"
+                path.write_bytes(make_crt_fixture(CRT_SYMBOLS, failure=mode == "failure"))
+                image, mapped = map_image(path)
+                check_code_targets(image, image.entry, 0x1200, 0x1220, 0x1240)
+                bindings = resolve_imports(image.imports, win32_bindings(self.library.riko_win32_export, crt=True))
+
+                def prepare(base):
+                    patch_image(mapped, image, base, bindings)
+                    second = 0x2000 if mode == "invalid" else 0x1220
+                    final = 0x2000 if mode == "invalid-void" else 0x1240
+                    struct.pack_into("<QQQQQ", mapped, 0x3000, base + 0x1200, 0,
+                                     base + second, 0, base + final)
+
+                with load_fixture(image, mapped, prepare) as base:
+                    rc = self.library.riko_start_crt_fixture(
+                        base, image.entry, 0x1000, 0x400, 0x3000, 0x40, 0x2000, 0x800,
+                    )
+                    self.assertEqual(rc, result)
+                    self.assertEqual(ctypes.c_uint32.from_address(base + 0x2340).value, mark)
+                    if mode == "ok":
+                        payload = ctypes.string_at(base + 0x2348, 28)
+                        self.assertEqual(struct.unpack("<Q4s4xQI", payload), (0, b"RIKO", 0, 12))
+
+    def test_native_unwind_lookup_finds_only_owned_function_ranges(self):
+        for unsorted in (False, True):
+            with self.subTest(unsorted=unsorted), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "function-table.exe"
+                path.write_bytes(make_unwind_fixture((UNWIND_LOOKUP,), unsorted=unsorted))
+                image, mapped = map_image(path)
+                exports = win32_bindings(self.library.riko_win32_export, unwind=True)
+                bindings = resolve_imports(image.imports, exports)
+                check_code_targets(image, image.entry)
+                with load_fixture(image, mapped, lambda base: patch_image(mapped, image, base, bindings)) as base:
+                    rc = self.library.riko_start_unwind_fixture(
+                        base, image.entry, image.size, image.unwind_rva, image.unwind_entries, 0x2000, 0x800,
+                    )
+                    data = struct.unpack("<7Q", ctypes.string_at(base + 0x2340, 56))
+                    if unsorted:
+                        self.assertEqual((rc, data), (E_INVALIDARG, (0,) * 7))
+                    else:
+                        self.assertEqual(rc, S_OK)
+                        self.assertEqual(data, (base, base + 0x3000, base, base + 0x300c, 0, 0, 0))
 
     def test_native_pe_file_calls_use_mapped_guest_buffers(self):
         with tempfile.TemporaryDirectory() as directory:

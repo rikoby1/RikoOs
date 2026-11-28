@@ -59,7 +59,30 @@ VMEM_QUERY_SYMBOL = ("api-ms-win-core-memory-l1-1-0.dll", "VirtualQueryEx")
 CURRENT_PROCESS_SYMBOL = ("api-ms-win-core-processthreads-l1-1-0.dll", "GetCurrentProcess")
 
 
-def win32_bindings(lookup, *, files=False, thread=False, xmem=False, vmem=False):
+CRT_RUNTIME_API = "api-ms-win-crt-runtime-l1-1-0.dll"
+CRT_HEAP_API = "api-ms-win-crt-heap-l1-1-0.dll"
+CRT_SYMBOLS = (
+    (CRT_RUNTIME_API, "_initterm_e"),
+    (CRT_RUNTIME_API, "_initterm"),
+    (CRT_RUNTIME_API, "_errno"),
+    (CRT_HEAP_API, "malloc"),
+    (CRT_HEAP_API, "calloc"),
+    (CRT_HEAP_API, "realloc"),
+    (CRT_HEAP_API, "free"),
+)
+
+
+UNWIND_LOOKUP = ("api-ms-win-core-rtlsupport-l1-1-0.dll", "RtlLookupFunctionEntry")
+
+
+KNOWN_NATIVE_IMPORTS = frozenset(
+    WIN32_SYMBOLS + FILE_SYMBOLS + THREAD_SYMBOLS + TIME_SYMBOLS + XMEM_SYMBOLS
+    + VMEM_SYMBOLS + PHYSICAL_SYMBOLS + CRT_SYMBOLS + (VMEM_QUERY_SYMBOL, CURRENT_PROCESS_SYMBOL, UNWIND_LOOKUP)
+)
+FIXTURE_ONLY_IMPORTS = frozenset({("xcrdapi.dll", "DStorageGetFactory")})
+
+
+def win32_bindings(lookup, *, files=False, thread=False, xmem=False, vmem=False, crt=False, unwind=False):
     """Convert the native export IDs into named IAT targets."""
     bindings = {}
     groups = [(1, WIN32_SYMBOLS), (19, TIME_SYMBOLS), (29, (CURRENT_PROCESS_SYMBOL,))]
@@ -71,6 +94,10 @@ def win32_bindings(lookup, *, files=False, thread=False, xmem=False, vmem=False)
         groups.extend(((22, XMEM_SYMBOLS), (26, PHYSICAL_SYMBOLS)))
     if vmem:
         groups.extend(((24, VMEM_SYMBOLS), (28, (VMEM_QUERY_SYMBOL,))))
+    if crt:
+        groups.append((30, CRT_SYMBOLS))
+    if unwind:
+        groups.append((37, (UNWIND_LOOKUP,)))
     for start, symbols in groups:
         for index, key in enumerate(symbols, start):
             address = lookup(index)

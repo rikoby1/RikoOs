@@ -5,6 +5,7 @@ import unittest
 
 from runtime.guest import patch_image, resolve_imports
 from runtime.pe_image import map_image, read_image
+from runtime.startup_check import summarize_startup
 
 
 class ImageTests(unittest.TestCase):
@@ -28,6 +29,34 @@ class ImageTests(unittest.TestCase):
     def image(self):
         self.path.write_bytes(self.data)
         return read_image(self.path)
+
+    def test_startup_metadata_and_blockers(self):
+        self.with_imports()
+        self.directory(3, 0x1048, 12)
+        self.directory(10, 0x10d0, 0x94)
+        struct.pack_into("<I", self.data, 0x2d0, 0x94)
+        struct.pack_into("<Q", self.data, 0x328, 0x140002008)
+        struct.pack_into("<I", self.data, 0x360, 0x100)
+        image = self.image()
+        self.assertEqual(image.load_config.security_cookie_rva, 0x2008)
+        report = summarize_startup(image)
+        self.assertEqual(report["execution"], "blocked")
+        self.assertEqual(report["unwind_entries"], 1)
+        self.assertTrue(report["load_configuration"]["security_cookie"])
+        self.assertEqual(report["imports"]["unresolved"], {"unclassified": 2})
+        self.assertNotIn("unresolved_imports", report)
+        details = summarize_startup(image, details=True)["unresolved_imports"]
+        self.assertEqual([entry["symbol"] for entry in details], ["Start", 42])
+
+    def test_malformed_startup_directory(self):
+        self.directory(3, 0x1008, 11)
+        with self.assertRaisesRegex(ValueError, "exception directory"):
+            self.image()
+        self.directory(3, 0, 0)
+        self.directory(10, 0x1008, 8)
+        struct.pack_into("<I", self.data, 0x208, 12)
+        with self.assertRaisesRegex(ValueError, "load configuration size"):
+            self.image()
 
     def test_plan_covers_raw_padding_and_zero_fill(self):
         image = self.image()

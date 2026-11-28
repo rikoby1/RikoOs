@@ -10,6 +10,7 @@ IMPORT_DESCRIPTOR = struct.Struct("<IIIII")
 DELAY_DESCRIPTOR = struct.Struct("<IIIIIIII")
 ORDINAL_FLAG = 1 << 63
 MAX_IMPORTS = 65536
+DEFAULT_IMAGE_LIMIT = 256 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -41,6 +42,14 @@ class Tls:
 
 
 @dataclass(frozen=True)
+class LoadConfig:
+    size: int
+    security_cookie_rva: int | None
+    guard_flags: int
+    guard_targets_present: bool
+
+
+@dataclass(frozen=True)
 class Image:
     base: int
     size: int
@@ -51,6 +60,9 @@ class Image:
     relocations: tuple[int, ...]
     tls: Tls | None
     header_size: int = 0
+    unwind_entries: int = 0
+    load_config: LoadConfig | None = None
+    unwind_rva: int = 0
 
 
 def _section_range(sections, rva, size, backed=False):
@@ -201,11 +213,43 @@ def _read_tls(read, sections, base, rva, size):
     return Tls(start - base if start else None, template_size, zero_fill, index_rva, tuple(callback_rvas), alignment)
 
 
+def _read_load_config(read, sections, base, rva, size):
+    if not rva and not size:
+        return None
+    if not rva or size < 4:
+        raise ValueError("Invalid PE load configuration")
+    offset, _ = _backing(sections, rva, size)
+    declared, = struct.unpack("<I", read(offset, 4))
+    if not 4 <= declared <= size:
+        raise ValueError("Invalid PE load configuration size")
+    config = read(offset, min(declared, 148))
+
+    def field(at, layout):
+        return struct.unpack_from(layout, config, at)[0] if at + struct.calcsize(layout) <= len(config) else 0
+
+    cookie = field(88, "<Q")
+    if cookie:
+        section, _, _ = _section_range(sections, cookie - base, 8)
+        if not section.flags & 0x80000000:
+            raise ValueError("PE security cookie must be writable")
+    return LoadConfig(declared, cookie - base if cookie else None, field(144, "<I"),
+                      bool(field(112, "<Q") or field(120, "<Q")))
+
+
+def _unwind_count(sections, rva, size):
+    if not rva and not size:
+        return 0
+    if not rva or not size or size % 12:
+        raise ValueError("Invalid AMD64 PE exception directory")
+    _backing(sections, rva, size)
+    return size // 12
+
+
 def read_image(path: Path) -> Image:
     return _inspect_image(path, None)
 
 
-def map_image(path: Path, max_image_size=256 * 1024 * 1024) -> tuple[Image, bytearray]:
+def map_image(path: Path, max_image_size=DEFAULT_IMAGE_LIMIT) -> tuple[Image, bytearray]:
     """Read and map the PE through a single file handle into a non-executable buffer."""
     if type(max_image_size) is not int or max_image_size <= 0:
         raise ValueError("Expected a positive PE image limit")
@@ -282,7 +326,11 @@ def _inspect_image(path, max_image_size):
         delay = _read_imports(read, sections, *directory(13), delay=True)
         relocations = _read_relocations(read, sections, *directory(5))
         tls = _read_tls(read, sections, base, *directory(9))
-        image = Image(base, image_size, entry, tuple(sections), imports, delay, relocations, tls, header_size)
+        unwind_rva, unwind_size = directory(3)
+        unwind_entries = _unwind_count(sections, unwind_rva, unwind_size)
+        load_config = _read_load_config(read, sections, base, *directory(10))
+        image = Image(base, image_size, entry, tuple(sections), imports, delay, relocations, tls,
+                      header_size, unwind_entries, load_config, unwind_rva)
         if max_image_size is None:
             return image
 

@@ -14,7 +14,7 @@ BITWISE_SOP2 = {
     0x90000000: "{lhs} >> ({rhs} & 31u)",  # S_LSHR_B32
     0x91000000: "uint(int({lhs}) >> ({rhs} & 31u))",  # S_ASHR_I32
 }
-SCALAR_SOP2 = {*BITWISE_SOP2, 0x80000000, 0x80800000, 0x85000000, 0x93800000, 0x94000000}
+SCALAR_SOP2 = {*BITWISE_SOP2, 0x80000000, 0x80800000, 0x82000000, 0x82800000, 0x85000000, 0x93800000, 0x94000000}
 
 COMPARE_SOPC = ("==", "!=", ">", ">=", "<", "<=")
 
@@ -170,6 +170,19 @@ def lower(code, *, output="s0", input_sgprs=()):
                 temporary = f"diff{index}"
                 statements.append(f"uint {temporary} = {lhs_text} - {rhs_text};")
                 condition = f"{lhs_text} < {rhs_text}"
+            elif scalar_op in (0x82000000, 0x82800000):  # S_ADDC_U32 / S_SUBB_U32
+                if not carry_written:
+                    raise UnsupportedInstruction(f"Uninitialized SCC at dword {index}")
+                intermediate = f"base{index}"
+                temporary = f"with_carry{index}"
+                if scalar_op == 0x82000000:
+                    statements.append(f"uint {intermediate} = {lhs_text} + {rhs_text};")
+                    statements.append(f"uint {temporary} = {intermediate} + scc;")
+                    condition = f"{intermediate} < {lhs_text} || {temporary} < {intermediate}"
+                else:
+                    statements.append(f"uint {intermediate} = {lhs_text} - {rhs_text};")
+                    statements.append(f"uint {temporary} = {intermediate} - scc;")
+                    condition = f"{lhs_text} < {rhs_text} || {intermediate} < scc"
             elif scalar_op in BITWISE_SOP2:
                 temporary = f"bits{index}"
                 result = BITWISE_SOP2[scalar_op].format(lhs=lhs_text, rhs=rhs_text)

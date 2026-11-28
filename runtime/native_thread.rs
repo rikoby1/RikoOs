@@ -1,6 +1,6 @@
 //! Per-invocation process state for native PE fixtures.
 use std::{
-    alloc::{alloc, alloc_zeroed, dealloc, Layout},
+    alloc::{alloc, alloc_zeroed, dealloc, realloc, Layout},
     cell::RefCell,
     collections::HashMap,
 };
@@ -25,6 +25,7 @@ thread_local! {
 enum HeapOwner {
     Win32,
     XboxDefault,
+    Crt,
 }
 
 struct GuestThread {
@@ -173,6 +174,39 @@ fn release(address: usize, owner: HeapOwner) -> i32 {
         unsafe { dealloc(address as *mut u8, layout) };
         state.heap_bytes -= layout.size();
         1
+    })
+}
+
+pub fn allocate_crt(size: usize, zeroed: bool) -> usize {
+    allocate(size, zeroed, HeapOwner::Crt)
+}
+
+pub fn release_crt(address: usize) -> bool {
+    address == 0 || release(address, HeapOwner::Crt) == 1
+}
+
+pub fn resize_crt(address: usize, size: usize) -> Result<usize, i32> {
+    with_state(Err(22), |state| {
+        let Some(&(layout, HeapOwner::Crt)) = state.heap.get(&address) else {
+            return Err(22);
+        };
+        if size > MAX_HEAP_BYTES - (state.heap_bytes - layout.size()) {
+            return Err(12);
+        }
+        let resized = unsafe { realloc(address as *mut u8, layout, size) } as usize;
+        if resized == 0 {
+            return Err(12);
+        }
+        state.heap.remove(&address);
+        state.heap.insert(
+            resized,
+            (
+                Layout::from_size_align(size, layout.align()).unwrap(),
+                HeapOwner::Crt,
+            ),
+        );
+        state.heap_bytes = state.heap_bytes - layout.size() + size;
+        Ok(resized)
     })
 }
 

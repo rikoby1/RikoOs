@@ -1,11 +1,13 @@
 //! Compiled x64 fixture. All guest entry points belong to this module.
 #![cfg(target_arch = "x86_64")]
 
+mod native_crt;
 mod native_files;
 mod native_host;
 mod native_static_tls;
 mod native_storage;
 mod native_thread;
+mod native_unwind;
 mod native_vmem;
 mod native_win32;
 mod native_xmem;
@@ -155,6 +157,8 @@ pub extern "C" fn riko_win32_export(id: u32) -> usize {
         7..=11 => native_files::address(id),
         24..=25 | 28 => native_vmem::address(id),
         26..=27 => native_xmem::address(id),
+        30..=36 => native_crt::address(id),
+        37 => native_unwind::address(),
         _ => native_thread::address(id),
     }
 }
@@ -188,19 +192,21 @@ pub unsafe extern "C" fn riko_start_mapped_fixture(
     let Some(end) = begin.checked_add(writable_size) else {
         return 0x8007_0057;
     };
-    native_vmem::scope(|| {
-        native_thread::scope(|| {
-            native_win32::with_writable(begin, end, || {
-                native_host::with_dispatch(files, || {
-                    // The caller checks all RVAs against the sealed mapping before entry.
-                    for &rva in unsafe { std::slice::from_raw_parts(callbacks, count) } {
-                        let attach: extern "win64" fn(usize, u32, usize) =
-                            unsafe { std::mem::transmute(base + rva) };
-                        attach(base, PROCESS_ATTACH, 0);
-                    }
-                    let start: extern "win64" fn() -> u32 =
-                        unsafe { std::mem::transmute(base + entry) };
-                    start()
+    native_crt::with_errno(|| {
+        native_vmem::scope(|| {
+            native_thread::scope(|| {
+                native_win32::with_writable(begin, end, || {
+                    native_host::with_dispatch(files, || {
+                        // The caller checks all RVAs against the sealed mapping before entry.
+                        for &rva in unsafe { std::slice::from_raw_parts(callbacks, count) } {
+                            let attach: extern "win64" fn(usize, u32, usize) =
+                                unsafe { std::mem::transmute(base + rva) };
+                            attach(base, PROCESS_ATTACH, 0);
+                        }
+                        let start: extern "win64" fn() -> u32 =
+                            unsafe { std::mem::transmute(base + entry) };
+                        start()
+                    })
                 })
             })
         })
@@ -318,6 +324,76 @@ pub unsafe extern "C" fn riko_start_static_tls_fixture(
                 entry,
                 callbacks,
                 count,
+                None,
+                writable_rva,
+                writable_size,
+            )
+        })
+    }
+}
+
+/// # Safety
+/// The range pairs describe live executable code and readable initializer
+/// table bytes in a sealed synthetic PE. The caller validates those mappings.
+#[no_mangle]
+pub unsafe extern "C" fn riko_start_crt_fixture(
+    base: usize,
+    entry: usize,
+    code_rva: usize,
+    code_size: usize,
+    table_rva: usize,
+    table_size: usize,
+    writable_rva: usize,
+    writable_size: usize,
+) -> u32 {
+    fn range(base: usize, rva: usize, size: usize) -> Option<(usize, usize)> {
+        let first = base.checked_add(rva)?;
+        Some((first, first.checked_add(size)?))
+    }
+    let (Some(code), Some(table)) = (
+        range(base, code_rva, code_size),
+        range(base, table_rva, table_size),
+    ) else {
+        return 0x8007_0057;
+    };
+    native_crt::with_image(code, table, || unsafe {
+        let no_callbacks = [];
+        riko_start_mapped_fixture(
+            base,
+            entry,
+            no_callbacks.as_ptr(),
+            0,
+            None,
+            writable_rva,
+            writable_size,
+        )
+    })
+}
+
+/// # Safety
+/// For sealed synthetic PE mappings only. The table must remain readable and
+/// immutable for the duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn riko_start_unwind_fixture(
+    base: usize,
+    entry: usize,
+    image_size: usize,
+    table_rva: usize,
+    count: usize,
+    writable_rva: usize,
+    writable_size: usize,
+) -> u32 {
+    let Some(table) = base.checked_add(table_rva) else {
+        return 0x8007_0057;
+    };
+    unsafe {
+        native_unwind::with_table(base, image_size, table, count, || {
+            let no_callbacks = [];
+            riko_start_mapped_fixture(
+                base,
+                entry,
+                no_callbacks.as_ptr(),
+                0,
                 None,
                 writable_rva,
                 writable_size,

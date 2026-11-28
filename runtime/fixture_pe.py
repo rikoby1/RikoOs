@@ -396,3 +396,70 @@ def _virtual_memory_entry(emit, relative, call):
     relative("89 05", 0x2378)
     query(0x2340, 0x2380, 0x23e4)
     emit("31 c0 48 83 c4 28 c3")
+
+
+def make_crt_fixture(imports, *, failure=False):
+    data = bytearray(_make_extended_fixture(imports, bytes(0x40), _crt_entry, text_size=0x400))
+    for rva, delta, result in ((0x1200, 1, 0), (0x1220, 2, 23 if failure else 0), (0x1240, 4, 0)):
+        add = bytes.fromhex("83 05") + struct.pack("<iB", 0x2340 - (rva + 7), delta)
+        code = add + b"\xb8" + struct.pack("<I", result) + b"\xc3"
+        offset = rva - 0x1000 + 0x200
+        data[offset:offset + len(code)] = code
+    return bytes(data)
+
+
+def _crt_entry(emit, relative, call):
+    emit("48 83 ec 28")
+    relative("48 8d 0d", 0x3000)
+    relative("48 8d 15", 0x3020)
+    call("_initterm_e")
+    emit("85 c0 74 05 48 83 c4 28 c3")
+    relative("48 8d 0d", 0x3020)
+    relative("48 8d 15", 0x3028)
+    call("_initterm")
+
+    emit("b9 08 00 00 00 ba 02 00 00 00")
+    call("calloc")
+    emit("48 85 c0 75 05 48 83 c4 28 c3")
+    emit("48 8b 10")
+    relative("48 89 15", 0x2348)
+    emit("c7 00 52 49 4b 4f 48 89 c1 ba 20 00 00 00")
+    call("realloc")
+    emit("48 85 c0 75 05 48 83 c4 28 c3")
+    emit("8b 10")
+    relative("89 15", 0x2350)
+    emit("48 89 c1")
+    call("free")
+    emit("48 c7 c1 ff ff ff ff")
+    call("malloc")
+    relative("48 89 05", 0x2358)
+    call("_errno")
+    emit("8b 00")
+    relative("89 05", 0x2360)
+    emit("31 c0 48 83 c4 28 c3")
+
+
+def make_unwind_fixture(imports, *, unsorted=False):
+    records = [(0x1000, 0x100a, 0x3018), (0x1040, 0x1140, 0x3018)]
+    if unsorted:
+        records.reverse()
+    table = b"".join(struct.pack("<III", *entry) for entry in records) + bytes((1, 0, 0, 0))
+    data = bytearray(_make_extended_fixture(imports, table, _unwind_entry))
+    struct.pack_into("<II", data, 0x98 + 112 + 3 * 8, 0x3000, 24)
+    return bytes(data)
+
+
+def _unwind_entry(emit, relative, call):
+    def lookup(pc, output, result):
+        relative("48 8d 0d", pc)
+        relative("48 8d 15", output)
+        emit("45 31 c0")
+        call("RtlLookupFunctionEntry")
+        relative("48 89 05", result)
+
+    emit("48 83 ec 28")
+    lookup(0x1004, 0x2340, 0x2348)
+    lookup(0x1044, 0x2350, 0x2358)
+    lookup(0x100a, 0x2360, 0x2368)  # End address is exclusive.
+    lookup(0x1044, 0x3000, 0x2370)  # Output cannot be in the read-only table.
+    emit("31 c0 48 83 c4 28 c3")

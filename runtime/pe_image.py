@@ -49,6 +49,7 @@ class Image:
     delay_imports: tuple[Import, ...]
     relocations: tuple[int, ...]
     tls: Tls | None
+    header_size: int = 0
 
 
 def _section_range(sections, rva, size, backed=False):
@@ -276,7 +277,7 @@ def _inspect_image(path, max_image_size):
         delay = _read_imports(read, sections, *directory(13), delay=True)
         relocations = _read_relocations(read, sections, *directory(5))
         tls = _read_tls(read, sections, base, *directory(9))
-        image = Image(base, image_size, entry, tuple(sections), imports, delay, relocations, tls)
+        image = Image(base, image_size, entry, tuple(sections), imports, delay, relocations, tls, header_size)
         if max_image_size is None:
             return image
 

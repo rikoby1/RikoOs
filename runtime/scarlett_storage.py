@@ -4,16 +4,19 @@ from dataclasses import dataclass
 from pathlib import Path
 from struct import Struct
 
+from .pages import PAGE_SIZE, PageMemory
 from .stream import MAX_REQUEST, StreamError, read_request
 
 # Layout observed in the local VIctory DirectStorage implementation.
 REQUEST = Struct("<QQQI4xQQIIQQ")
 ZLIB = 1
+PAGE_DESTINATION = 1 << 21
 S_OK = 0
 E_PENDING = 0x8000000A
 E_NOTIMPL = 0x80004001
 E_INVALIDARG = 0x80070057
 E_INVALIDDATA = 0x8007000D
+E_OUTOFMEMORY = 0x8007000E
 
 
 @dataclass
@@ -25,12 +28,14 @@ class Completion:
 class StorageQueue:
     """Serialized submit backend. The loader supplies opaque source and buffer bindings."""
 
-    def __init__(self, sources: dict[int, Path], buffers: dict[int, bytearray], capacity=4159):
+    def __init__(self, sources: dict[int, Path], buffers: dict[int, bytearray], capacity=4159,
+                 pages: PageMemory | None = None):
         if capacity < 1:
             raise ValueError("Storage queue capacity must be positive")
         self.sources = sources
         self.buffers = buffers
         self.capacity = capacity
+        self.pages = pages
         self.commands = deque()
         self.first_error = None
 
@@ -63,20 +68,42 @@ class StorageQueue:
 
     def _read(self, request):
         options, destination, page_offset, capacity, source, offset, size, intermediate, _, _ = request
-        if options not in (0, ZLIB) or page_offset or intermediate:
+        to_pages = bool(options & PAGE_DESTINATION)
+        compressed = bool(options & ZLIB)
+        if options & ~(ZLIB | PAGE_DESTINATION) or (page_offset and not to_pages) or intermediate:
             return E_NOTIMPL, "Unsupported storage flags or transforms"
-        if not source or not destination or source not in self.sources or destination not in self.buffers:
+        if not source or not destination or source not in self.sources:
             return E_INVALIDARG, "Unbound storage source or destination"
-        target = self.buffers[destination]
-        if capacity > min(len(target), MAX_REQUEST) or size > MAX_REQUEST:
-            return E_INVALIDARG, "Storage request exceeds the destination or host limit"
-        if not options and size > capacity:
+        if capacity > MAX_REQUEST or size > MAX_REQUEST:
+            return E_INVALIDARG, "Storage request exceeds the host limit"
+        if not compressed and size > capacity:
             return E_INVALIDARG, "Raw request exceeds destination capacity"
+        decoded_size = capacity if compressed else size
+
+        if to_pages:
+            if self.pages is None:
+                return E_NOTIMPL, "Physical page registry is unavailable"
+            try:
+                write = self.pages.bind_write(destination, page_offset & (PAGE_SIZE - 1), decoded_size)
+            except ValueError as exc:
+                return E_INVALIDARG, str(exc)
+        else:
+            target = self.buffers.get(destination)
+            if target is None or capacity > len(target):
+                return E_INVALIDARG, "Unbound or undersized storage destination"
+
+            def write(data):
+                target[:len(data)] = data
 
         try:
-            decoded = read_request(self.sources[source], offset, size, capacity if options else size,
-                                   "zlib" if options else "raw")
+            decoded = read_request(self.sources[source], offset, size, decoded_size,
+                                   "zlib" if compressed else "raw")
         except StreamError as exc:
             return E_INVALIDDATA, str(exc)
-        target[:len(decoded)] = decoded
+        try:
+            write(decoded)
+        except MemoryError as exc:
+            return E_OUTOFMEMORY, str(exc)
+        except ValueError as exc:
+            return E_INVALIDARG, str(exc)
         return S_OK, ""

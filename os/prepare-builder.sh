@@ -22,7 +22,7 @@ fi
 
 set -- live-build debootstrap xorriso squashfs-tools dosfstools mtools \
     grub-efi-amd64-bin grub-efi-amd64-signed shim-signed \
-    build-essential cmake glslc spirv-tools libvulkan-dev ca-certificates
+    build-essential cmake glslc spirv-tools libvulkan-dev python3 rustc ca-certificates
 if [ "$mode" = --install ]; then
     if [ "$(id -u)" -ne 0 ]; then
         echo "Paket kurulumu için Debian derleme ortamında root gerekiyor." >&2

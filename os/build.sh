@@ -5,6 +5,11 @@ sh "$src/prepare-builder.sh" --check
 test "$(id -u)" = 0 || { echo 'live-build chroot için root gerekli.' >&2; exit 1; }
 # A fresh directory prevents stale live-build state and accidental overwrites.
 build=$(mktemp -d "$src/build-XXXXXXXX")
+# Check the actual builder's Linux calling convention before image creation.
+(
+    cd "$src/.."
+    RIKO_NATIVE_BUILD_DIR="$build/native-check" python3 -m runtime.check_native_gateway -v
+)
 cd "$build"
 cmake -S "$src/../graphics" -B native-gpu -DCMAKE_BUILD_TYPE=Release
 cmake --build native-gpu --parallel 2
@@ -25,7 +30,7 @@ install -m 644 native-gpu/scene.*.spv "$gpu/"
 install -d config/includes.chroot/opt/riko/probe
 install -m 644 "$src"/../probe/*.py config/includes.chroot/opt/riko/probe/
 install -d config/includes.chroot/opt/riko/runtime
-for module in saves stream scarlett_storage pe_image guest import_inventory; do
+for module in saves stream pages xmem scarlett_storage pe_image guest import_inventory; do
     install -m 644 "$src/../runtime/$module.py" config/includes.chroot/opt/riko/runtime/
 done
 lb build

@@ -37,8 +37,13 @@ def read_request(path: Path, offset: int, stored_size: int, decoded_size: int, c
         raise StreamError("Short storage read")
     if codec == "raw":
         return payload
+    return inflate_exact(payload, decoded_size)
 
-    decoder = zlib.decompressobj()
+
+def inflate_exact(payload, decoded_size, *, raw=False):
+    if len(payload) > MAX_REQUEST or not 0 <= decoded_size <= MAX_REQUEST:
+        raise StreamError("Zlib request exceeds the host limit")
+    decoder = zlib.decompressobj(-zlib.MAX_WBITS if raw else zlib.MAX_WBITS)
     try:
         decoded = decoder.decompress(payload, decoded_size + 1)
     except zlib.error as exc:

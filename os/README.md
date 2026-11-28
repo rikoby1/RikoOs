@@ -6,6 +6,8 @@ Debian 13 amd64, live-build, GRUB EFI ve SquashFS. Oturum katmanı RAM'dedir. Xo
 
 Derlemeye ayrılmış bir Debian 13 amd64 ortamında depo kökünden bağımlılıkları `sh os/prepare-builder.sh --check` ile denetle. Eksik paketler varsa root olarak `sh os/prepare-builder.sh --install` çalıştır. Kurulum Debian aynasına erişim gerektirir. Ardından root olarak `sh os/build.sh` çalıştır. Her deneme os altında ayrı build dizininde ISO ve SHA-256 üretir. Debian paket güncellemeleri ve araç sürümleri çıktıyı değiştirebilir. Fiziksel diske yazma adımı yoktur.
 
+İmaj üretiminden önce aynı Linux derleme ortamı Rust fixture'ını derler ve Win64/SysV, sentetik PE/TLS ve DirectStorage testlerini çalıştırır. Geçit testi başarısızsa live-build başlamaz. Fixture kitaplığı yalnızca derleme dizininde kalır.
+
 Grafik menüsündeki doğrulama düğmesi imajla gelen Linux RikoGPU ikilisini çalıştırır ve gerçek piksel denetimini gösterir. Sistem menüsünde RikoProbe kullanıcının RAM tabanlı oturum dizinine hardware-report.json yazar.
 
 ## Depolama sınırı

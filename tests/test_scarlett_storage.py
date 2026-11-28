@@ -2,11 +2,14 @@ import ctypes as c
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 import zlib
 
+from runtime.pages import PAGE_SIZE, PageMemory
 from runtime.scarlett_storage import (
-    E_INVALIDARG, E_INVALIDDATA, E_NOTIMPL, E_PENDING, S_OK, StorageQueue,
+    E_INVALIDARG, E_INVALIDDATA, E_NOTIMPL, E_PENDING, PAGE_DESTINATION, S_OK, StorageQueue,
 )
+from runtime.stream import read_request
 
 
 class GuestRequest(c.LittleEndianStructure):
@@ -18,8 +21,8 @@ class GuestRequest(c.LittleEndianStructure):
     ]
 
 
-def record(offset, size, capacity=16, flags=0, target=0x1000):
-    return bytes(GuestRequest(flags, target, 0, capacity, 0x2000, offset, size, 0, 0, 0))
+def record(offset, size, capacity=16, flags=0, target=0x1000, page_offset=0):
+    return bytes(GuestRequest(flags, target, page_offset, capacity, 0x2000, offset, size, 0, 0, 0))
 
 
 class ScarlettStorageTests(unittest.TestCase):
@@ -86,3 +89,54 @@ class ScarlettStorageTests(unittest.TestCase):
         self.assertEqual(marker.hresult, E_PENDING)
         queue.submit()
         self.assertEqual(marker.hresult, S_OK)
+
+    def page_queue(self):
+        pages = PageMemory()
+        pages.map_page(7, ord("!"))
+        pages.map_page(99, ord("?"))
+        self.queue = StorageQueue({0x2000: self.file}, {}, pages=pages)
+        return pages
+
+    def test_binds_page_list_at_submit_and_scatters(self):
+        pages = self.page_queue()
+        self.queue.enqueue_request(record(4, len(self.compressed), flags=PAGE_DESTINATION | 1,
+                                          page_offset=PAGE_SIZE - 2))
+        marker = self.queue.enqueue_status()
+        pages.map_list(0x1000, [7, 99])
+        self.queue.submit()
+        self.assertEqual(marker.hresult, S_OK)
+        self.assertTrue(pages.read_page(7).endswith(b"!12"))
+        self.assertTrue(pages.read_page(99).startswith(b"34567890123456?"))
+
+    def test_missing_second_page_and_corruption_preserve_bytes(self):
+        pages = self.page_queue()
+        pages.map_list(0x1000, [7, 99])
+        pages.unmap_page(99)
+        self.queue.enqueue_request(record(0, 4, flags=PAGE_DESTINATION, page_offset=PAGE_SIZE - 2))
+        absent = self.queue.enqueue_status()
+        self.queue.submit()
+        pages.map_page(99, ord("?"))
+        self.queue.enqueue_request(record(4, len(self.compressed) - 1, flags=PAGE_DESTINATION | 1,
+                                          page_offset=PAGE_SIZE - 2))
+        corrupt = self.queue.enqueue_status()
+        self.queue.submit()
+        self.assertEqual((absent.hresult, corrupt.hresult), (E_INVALIDARG, E_INVALIDDATA))
+        self.assertEqual(pages.read_page(7), b"!" * PAGE_SIZE)
+        self.assertEqual(pages.read_page(99), b"?" * PAGE_SIZE)
+
+    def test_remap_during_read_prevents_publishing(self):
+        pages = self.page_queue()
+        pages.map_list(0x1000, [7, 99])
+        self.queue.enqueue_request(record(0, 4, flags=PAGE_DESTINATION, page_offset=PAGE_SIZE - 2))
+        marker = self.queue.enqueue_status()
+
+        def read_then_remap(*args):
+            data = read_request(*args)
+            pages.map_page(99, ord("+"))
+            return data
+
+        with patch("runtime.scarlett_storage.read_request", side_effect=read_then_remap):
+            self.queue.submit()
+        self.assertEqual(marker.hresult, E_INVALIDARG)
+        self.assertEqual(pages.read_page(7), b"!" * PAGE_SIZE)
+        self.assertEqual(pages.read_page(99), b"+" * PAGE_SIZE)

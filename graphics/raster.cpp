@@ -277,19 +277,22 @@ struct TextureSet {
         VkSampler sampler{};
         VK_TRY(vkCreateSampler(device,&si,nullptr,&sampler));
         cleanup.calls.emplace_back([=]{ vkDestroySampler(device,sampler,nullptr); });
-        VkDescriptorSetLayoutBinding binding{};
-        binding.descriptorCount = 1;
-        binding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        binding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        const std::array<VkDescriptorSetLayoutBinding, 2> bindings{{
+            {3, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {7, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        }};
         VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        li.bindingCount = 1;
-        li.pBindings = &binding;
+        li.bindingCount = static_cast<uint32_t>(bindings.size());
+        li.pBindings = bindings.data();
         VK_TRY(vkCreateDescriptorSetLayout(device,&li,nullptr,&layout));
         cleanup.calls.emplace_back([this,device]{ vkDestroyDescriptorSetLayout(device,layout,nullptr); });
-        VkDescriptorPoolSize size{binding.descriptorType,1};
+        const std::array<VkDescriptorPoolSize, 2> sizes{{
+            {bindings[0].descriptorType, 1}, {bindings[1].descriptorType, 1},
+        }};
         VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        pi.maxSets = pi.poolSizeCount = 1;
-        pi.pPoolSizes = &size;
+        pi.maxSets = 1;
+        pi.poolSizeCount = static_cast<uint32_t>(sizes.size());
+        pi.pPoolSizes = sizes.data();
         VkDescriptorPool pool{};
         VK_TRY(vkCreateDescriptorPool(device,&pi,nullptr,&pool));
         cleanup.calls.emplace_back([=]{ vkDestroyDescriptorPool(device,pool,nullptr); });
@@ -298,13 +301,21 @@ struct TextureSet {
         ai.pSetLayouts = &layout;
         ai.descriptorSetCount = 1;
         VK_TRY(vkAllocateDescriptorSets(device,&ai,&set));
-        VkDescriptorImageInfo image{sampler,texture.view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        write.dstSet = set;
-        write.descriptorType = binding.descriptorType;
-        write.descriptorCount = 1;
-        write.pImageInfo = &image;
-        vkUpdateDescriptorSets(device,1,&write,0,nullptr);
+        const std::array<VkDescriptorImageInfo, 2> descriptors{{
+            {VK_NULL_HANDLE, texture.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+            {sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED},
+        }};
+        std::array<VkWriteDescriptorSet, 2> writes{};
+        for (size_t i = 0; i < writes.size(); ++i) {
+            auto& write = writes[i];
+            write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            write.dstSet = set;
+            write.dstBinding = bindings[i].binding;
+            write.descriptorType = bindings[i].descriptorType;
+            write.descriptorCount = 1;
+            write.pImageInfo = &descriptors[i];
+        }
+        vkUpdateDescriptorSets(device,static_cast<uint32_t>(writes.size()),writes.data(),0,nullptr);
     }
 };
 

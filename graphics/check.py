@@ -73,7 +73,7 @@ def main():
     args = parser.parse_args()
     result = dict(status="failed", environment=environment(), utc=datetime.now(timezone.utc).isoformat(),
                   validation_requested=not args.no_validation, sync_validation=not args.no_validation,
-                  scene="sampled_triangle_128x96_v1", devices=[], staged_transfers=[])
+                  scene="sampled_triangle_128x96_separate_descriptors_v2", devices=[], staged_transfers=[])
     try:
         command = [str(build()), str(BUILD), "off" if args.no_validation else "on"]
         if args.gpu is not None:

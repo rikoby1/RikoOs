@@ -15,6 +15,8 @@ Derleme `spirv-val` ile Vulkan 1.1 shader doğrulaması çalıştırır. Yüklem
 
 ## Windows sonuçları
 
+[windows-descriptor-reference.json](windows-descriptor-reference.json), sentetik sahnenin ikinci sürümünü kaydeder. GLSL örnekleme, ayrı sampled-image ve sampler descriptor'larını sırasıyla binding 3 ve 7 üzerinden kullanır. Windows'ta her GPU 12.288 pikselin tamamını doğru çizdi. Synchronization validation sıfır hata verdi. Hatalı shader kontrolü 3.456 farkı yakaladı. Dosya Xbox shader dönüşümü veya oyun sahnesi için sonuç içermez.
+
 [windows-reference.json](windows-reference.json) senkronizasyon doğrulaması açıkken AMD 1002:1636 ve NVIDIA 10de:25a2 üzerinde ayrı ayrı 12.288 doğru piksel ve sıfır Vulkan hatası kaydetti. Negatif kontrol öngörülen 3.456 pikseli yakaladı. Her aygıt çiftinde 5 ölçümlü aktarım doğrulandı.
 
 [windows-transfer.json](windows-transfer.json) doğrulama katmanı kapalı koşuda 4 MiB için AMD → NVIDIA medyan 2,473 ms, NVIDIA → AMD medyan 2,191 ms kaydetti. Örnek sayısı ve tek yük boyutu kullanım alanını sınırlar. Hedef makinada native Linux üzerinde karşılaştırmalı test ve gerçek bir render/present yükü planlanıyor. Aynı sahnede oyun CPU/GPU süreleri ölçülene kadar otomatik hibrit profil seçimi ertelendi.

@@ -94,3 +94,43 @@ class ImageTests(unittest.TestCase):
         struct.pack_into("<Q", self.data, 0x268, (1 << 63) + 65536)
         with self.assertRaisesRegex(ValueError, "import ordinal"):
             self.image()
+
+    def directory(self, index, rva, size):
+        struct.pack_into("<I", self.data, 0x98 + 108, 16)
+        struct.pack_into("<II", self.data, 0x98 + 112 + index * 8, rva, size)
+
+    def test_delay_import_is_separate(self):
+        self.with_imports()
+        self.directory(1, 0, 0)
+        self.directory(13, 0x1020, 64)
+        struct.pack_into("<IIIIIIII", self.data, 0x220, 1, 0x10a0, 0x2000,
+                         0x1080, 0x1060, 0, 0, 0)
+        image = self.image()
+        self.assertEqual(image.imports, ())
+        self.assertEqual([item.iat_rva for item in image.delay_imports], [0x1080, 0x1088])
+        struct.pack_into("<I", self.data, 0x220, 0)
+        with self.assertRaisesRegex(ValueError, "delay import"):
+            self.image()
+
+    def test_dir64_relocation_targets(self):
+        self.with_imports()
+        self.directory(5, 0x1120, 12)
+        struct.pack_into("<IIHH", self.data, 0x320, 0x1000, 12, 0xa100, 0)
+        self.assertEqual(self.image().relocations, (0x1100,))
+        struct.pack_into("<H", self.data, 0x32a, 0xa104)
+        with self.assertRaisesRegex(ValueError, "Overlapping PE relocation"):
+            self.image()
+
+    def test_tls_template_index_and_callbacks(self):
+        self.with_imports()
+        self.directory(9, 0x1140, 40)
+        base = 0x140000000
+        struct.pack_into("<QQQQII", self.data, 0x340, base + 0x10f0, base + 0x10f4,
+                         base + 0x2000, base + 0x1100, 16, 0)
+        struct.pack_into("<QQ", self.data, 0x300, base + 0x1004, 0)
+        tls = self.image().tls
+        self.assertEqual((tls.template_rva, tls.template_size, tls.zero_fill, tls.index_rva, tls.callbacks),
+                         (0x10f0, 4, 16, 0x2000, (0x1004,)))
+        struct.pack_into("<Q", self.data, 0x300, base + 0x2000)
+        with self.assertRaisesRegex(ValueError, "outside file-backed"):
+            self.image()

@@ -25,7 +25,7 @@ install -m 644 native-gpu/scene.*.spv "$gpu/"
 install -d config/includes.chroot/opt/riko/probe
 install -m 644 "$src"/../probe/*.py config/includes.chroot/opt/riko/probe/
 install -d config/includes.chroot/opt/riko/runtime
-for module in saves stream scarlett_storage pe_image; do
+for module in saves stream scarlett_storage pe_image guest import_inventory; do
     install -m 644 "$src/../runtime/$module.py" config/includes.chroot/opt/riko/runtime/
 done
 lb build

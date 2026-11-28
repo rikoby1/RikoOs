@@ -7,6 +7,7 @@ from pathlib import Path
 import struct
 
 IMPORT_DESCRIPTOR = struct.Struct("<IIIII")
+DELAY_DESCRIPTOR = struct.Struct("<IIIIIIII")
 ORDINAL_FLAG = 1 << 63
 MAX_IMPORTS = 65536
 
@@ -30,25 +31,47 @@ class Import:
 
 
 @dataclass(frozen=True)
+class Tls:
+    template_rva: int | None
+    template_size: int
+    zero_fill: int
+    index_rva: int
+    callbacks: tuple[int, ...]
+
+
+@dataclass(frozen=True)
 class Image:
     base: int
     size: int
     entry: int
     sections: tuple[Section, ...]
     imports: tuple[Import, ...]
+    delay_imports: tuple[Import, ...]
+    relocations: tuple[int, ...]
+    tls: Tls | None
 
 
-def _read_imports(read, sections, directory_rva, directory_size):
+def _section_range(sections, rva, size, backed=False):
+    for section in sections:
+        available = min(section.virtual_size, section.raw_size) if backed else section.virtual_size
+        delta = rva - section.rva
+        if 0 <= delta < available and size <= available - delta:
+            return section, delta, available - delta
+    kind = "file-backed" if backed else "mapped"
+    raise ValueError(f"PE RVA outside {kind} sections")
+
+
+def _backing(sections, rva, size):
+    section, delta, available = _section_range(sections, rva, size, backed=True)
+    return section.raw_offset + delta, available
+
+
+def _read_imports(read, sections, directory_rva, directory_size, *, delay=False):
     if not directory_rva and not directory_size:
         return ()
 
     def backing(rva, size):
-        for section in sections:
-            available = min(section.virtual_size, section.raw_size)
-            delta = rva - section.rva
-            if 0 <= delta < available and size <= available - delta:
-                return section.raw_offset + delta, available - delta
-        raise ValueError("PE import points outside file-backed sections")
+        return _backing(sections, rva, size)
 
     def c_string(rva, prefix=0):
         offset, available = backing(rva, prefix + 1)
@@ -58,16 +81,24 @@ def _read_imports(read, sections, directory_rva, directory_size):
             raise ValueError("Invalid PE import name")
         return value.decode("ascii")
 
-    if not directory_rva or not IMPORT_DESCRIPTOR.size <= directory_size <= 65536:
+    descriptor = DELAY_DESCRIPTOR if delay else IMPORT_DESCRIPTOR
+    if not directory_rva or not descriptor.size <= directory_size <= 65536:
         raise ValueError("Invalid PE import directory")
     table_offset, _ = backing(directory_rva, directory_size)
     descriptors = read(table_offset, directory_size)
     imports = []
     used_slots = set()
-    for cursor in range(0, directory_size - IMPORT_DESCRIPTOR.size + 1, IMPORT_DESCRIPTOR.size):
-        lookup, time, forwarder, name, iat = IMPORT_DESCRIPTOR.unpack_from(descriptors, cursor)
-        if not (lookup or time or forwarder or name or iat):
+    for cursor in range(0, directory_size - descriptor.size + 1, descriptor.size):
+        fields = descriptor.unpack_from(descriptors, cursor)
+        if not any(fields):
             return tuple(imports)
+        if delay:
+            attributes, name, handle, iat, lookup, bound, unload, _ = fields
+            if attributes != 1 or not lookup or bound or unload:
+                raise ValueError("Unsupported PE delay import descriptor (requires unbound RVAs)")
+            _section_range(sections, handle, 8)
+        else:
+            lookup, _, _, name, iat = fields
         if not name or not iat or iat % 8 or lookup % 8:
             raise ValueError("Missing or misaligned PE import fields")
         dll = c_string(name)
@@ -97,6 +128,71 @@ def _read_imports(read, sections, directory_rva, directory_size):
         else:
             raise ValueError("Missing PE import thunk terminator")
     raise ValueError("Missing PE import descriptor terminator")
+
+
+def _read_relocations(read, sections, rva, size):
+    if not rva and not size:
+        return ()
+    if not rva or not 8 <= size <= 8 * 1024 * 1024:
+        raise ValueError("Invalid PE relocation directory")
+    offset, _ = _backing(sections, rva, size)
+    data = read(offset, size)
+    cursor = 0
+    targets = set()
+    while cursor < size:
+        if size - cursor < 8:
+            raise ValueError("Truncated PE relocation block")
+        page, block_size = struct.unpack_from("<II", data, cursor)
+        if page % 4096 or block_size < 8 or block_size % 4 or block_size > size - cursor:
+            raise ValueError("Invalid PE relocation block")
+        for (fixup,) in struct.iter_unpack("<H", data[cursor + 8:cursor + block_size]):
+            kind = fixup >> 12
+            if kind == 0:
+                continue
+            if kind != 10:
+                raise ValueError("Unsupported AMD64 PE relocation type")
+            target = page + (fixup & 4095)
+            _section_range(sections, target, 8)
+            if target in targets:
+                raise ValueError("Duplicate PE relocation target")
+            targets.add(target)
+        cursor += block_size
+    ordered = tuple(sorted(targets))
+    if any(b - a < 8 for a, b in zip(ordered, ordered[1:])):
+        raise ValueError("Overlapping PE relocation targets")
+    return ordered
+
+
+def _read_tls(read, sections, base, rva, size):
+    if not rva and not size:
+        return None
+    if not rva or size != 40:
+        raise ValueError("Invalid PE TLS directory")
+    offset, _ = _backing(sections, rva, size)
+    start, end, index, callbacks, zero_fill, _ = struct.unpack("<QQQQII", read(offset, size))
+    if (start or end) and not base <= start <= end:
+        raise ValueError("Invalid PE TLS template range")
+    template_size = end - start
+    if template_size:
+        _backing(sections, start - base, template_size)
+    index_rva = index - base
+    section, _, _ = _section_range(sections, index_rva, 4)
+    if not section.flags & 0x80000000:
+        raise ValueError("PE TLS index must be writable")
+    callback_rvas = []
+    if callbacks:
+        offset, available = _backing(sections, callbacks - base, 8)
+        for (va,) in struct.iter_unpack("<Q", read(offset, min(available // 8, 1024) * 8)):
+            if va == 0:
+                break
+            callback = va - base
+            section, _, _ = _section_range(sections, callback, 1, backed=True)
+            if not section.flags & 0x20000000:
+                raise ValueError("PE TLS callback must be executable")
+            callback_rvas.append(callback)
+        else:
+            raise ValueError("Missing PE TLS callback terminator")
+    return Tls(start - base if start else None, template_size, zero_fill, index_rva, tuple(callback_rvas))
 
 
 def read_image(path: Path) -> Image:
@@ -132,7 +228,10 @@ def read_image(path: Path) -> Image:
         directory_count, = struct.unpack_from("<I", optional, 108)
         if directory_count > (len(optional) - 112) // 8:
             raise ValueError("PE data directories exceed the optional header")
-        import_directory = struct.unpack_from("<II", optional, 120) if directory_count >= 2 else (0, 0)
+        def directory(index):
+            if index >= directory_count:
+                return 0, 0
+            return struct.unpack_from("<II", optional, 112 + index * 8)
         table_offset = pe + 24 + optional_size
         if not table_offset + count * 40 <= header_size <= min(file_size, image_size):
             raise ValueError("PE section table extends beyond the headers")
@@ -160,8 +259,11 @@ def read_image(path: Path) -> Image:
         if not any(s.flags & 0x20000000 and s.rva <= entry < s.rva + min(s.virtual_size, s.raw_size)
                    for s in sections):
             raise ValueError("PE entry must be in a file-backed executable section")
-        imports = _read_imports(read, sections, *import_directory)
-        return Image(base, image_size, entry, tuple(sections), imports)
+        imports = _read_imports(read, sections, *directory(1))
+        delay = _read_imports(read, sections, *directory(13), delay=True)
+        relocations = _read_relocations(read, sections, *directory(5))
+        tls = _read_tls(read, sections, base, *directory(9))
+        return Image(base, image_size, entry, tuple(sections), imports, delay, relocations, tls)
 
 
 def main():

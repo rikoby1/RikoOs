@@ -51,21 +51,25 @@ pub(crate) extern "win64" fn set_last_error(value: u32) {
     LAST_ERROR.with(|error| error.set(value));
 }
 
-fn write_integer(out: usize, value: i64) -> i32 {
-    let allowed =
-        WRITABLE.with(
-            |range| match (range.get(), out.checked_add(std::mem::size_of::<i64>())) {
-                (Some((begin, end)), Some(last)) => out >= begin && last <= end,
-                _ => false,
-            },
-        );
-    if !allowed {
+pub fn writable(out: usize, size: usize) -> bool {
+    let Some(last) = out.checked_add(size) else {
+        return false;
+    };
+    WRITABLE.with(|range| {
+        range
+            .get()
+            .is_some_and(|(begin, end)| out >= begin && last <= end)
+    }) || super::native_thread::heap_contains(out, last)
+}
+
+fn write_integer(out: usize, value: u64) -> i32 {
+    if !writable(out, 8) {
         set_last_error(998); // ERROR_NOACCESS
         return 0;
     }
-    // The entry wrapper supplies a writable guest mapping for this call scope.
+    // The entry wrapper registers a writable guest mapping or an active heap allocation.
     unsafe {
-        std::ptr::write_unaligned(out as *mut i64, value);
+        std::ptr::write_unaligned(out as *mut u64, value);
     }
     1
 }
@@ -80,8 +84,83 @@ extern "win64" fn performance_counter(out: usize) -> i32 {
         .get_or_init(Instant::now)
         .elapsed()
         .as_nanos()
-        .min(i64::MAX as u128) as i64;
+        .min(i64::MAX as u128) as u64;
     write_integer(out, value)
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetTickCount64() -> u64;
+    fn GetSystemTimeAsFileTime(out: *mut u64);
+    fn GetSystemTimePreciseAsFileTime(out: *mut u64);
+}
+
+#[cfg(windows)]
+extern "win64" fn ticks_since_boot() -> u64 {
+    unsafe { GetTickCount64() }
+}
+
+#[cfg(target_os = "linux")]
+extern "win64" fn ticks_since_boot() -> u64 {
+    const CLOCK_BOOTTIME: i32 = 7;
+    #[repr(C)]
+    struct Timespec {
+        seconds: i64,
+        nanoseconds: i64,
+    }
+    extern "C" {
+        fn clock_gettime(clock_id: i32, time: *mut Timespec) -> i32;
+    }
+    let mut time = Timespec {
+        seconds: 0,
+        nanoseconds: 0,
+    };
+    if unsafe { clock_gettime(CLOCK_BOOTTIME, &mut time) } != 0 {
+        set_last_error(31); // ERROR_GEN_FAILURE
+        return 0;
+    }
+    (time.seconds as u64).saturating_mul(1000) + time.nanoseconds as u64 / 1_000_000
+}
+
+#[cfg(windows)]
+fn filetime(precise: bool) -> Option<u64> {
+    let mut value = 0;
+    unsafe {
+        if precise {
+            GetSystemTimePreciseAsFileTime(&mut value);
+        } else {
+            GetSystemTimeAsFileTime(&mut value);
+        }
+    }
+    Some(value)
+}
+
+#[cfg(target_os = "linux")]
+fn filetime(_precise: bool) -> Option<u64> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let now = SystemTime::now();
+    let unix_ticks = match now.duration_since(UNIX_EPOCH) {
+        Ok(after) => (after.as_nanos() / 100) as i128,
+        Err(before) => -((before.duration().as_nanos() / 100) as i128),
+    };
+    u64::try_from(116_444_736_000_000_000 + unix_ticks).ok()
+}
+
+fn store_filetime(out: usize, precise: bool) {
+    if let Some(value) = filetime(precise) {
+        write_integer(out, value);
+    } else {
+        set_last_error(87);
+    }
+}
+
+extern "win64" fn system_time(out: usize) {
+    store_filetime(out, false);
+}
+
+extern "win64" fn precise_system_time(out: usize) {
+    store_filetime(out, true);
 }
 
 pub fn address(id: u32) -> usize {
@@ -92,6 +171,9 @@ pub fn address(id: u32) -> usize {
         4 => set_last_error as extern "win64" fn(u32) as usize,
         5 => performance_frequency as extern "win64" fn(usize) -> i32 as usize,
         6 => performance_counter as extern "win64" fn(usize) -> i32 as usize,
+        19 => ticks_since_boot as extern "win64" fn() -> u64 as usize,
+        20 => system_time as extern "win64" fn(usize) as usize,
+        21 => precise_system_time as extern "win64" fn(usize) as usize,
         _ => 0,
     }
 }

@@ -57,3 +57,23 @@ class ScalarTests(unittest.TestCase):
             lower(program)
         with self.assertRaisesRegex(ValueError, "Invalid guest SGPR"):
             lower(program, input_sgprs=(2, 2))
+
+
+    def test_subtract_borrow_and_select_preserves_scc(self):
+        shader = lower(encode(0x80808281, 0x85008182, 0xbe8103fd, 0xbf810000))
+        self.assertEqual(shader, [
+            "uint diff0 = 1u - 2u;", "uint scc = uint(1u < 2u);",
+            "uint s0 = diff0;", "s0 = scc != 0u ? 2u : 1u;", "uint s1 = scc;",
+        ])
+        with self.assertRaisesRegex(UnsupportedInstruction, "Uninitialized SCC"):
+            lower(encode(0x85008182, 0xbf810000))
+
+    def test_32_bit_bitwise_operators_and_shift_counts(self):
+        for opcode, expression in (
+            (0x87000000, "s2 & 33u"), (0x88000000, "s2 | 33u"),
+            (0x89000000, "s2 ^ 33u"), (0x8f000000, "s2 << (33u & 31u)"),
+            (0x90000000, "s2 >> (33u & 31u)"), (0x91000000, "uint(int(s2) >> (33u & 31u))"),
+        ):
+            with self.subTest(opcode=opcode):
+                shader = lower(encode(opcode | 0xa102, 0xbf810000), input_sgprs=(2,))
+                self.assertEqual(shader[1:3], [f"uint bits0 = {expression};", "uint scc = uint(bits0 != 0u);"])

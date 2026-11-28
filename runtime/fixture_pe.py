@@ -56,28 +56,27 @@ def make_fixture():
     return bytes(data)
 
 
-def make_file_fixture(file_symbols):
-    """Generate a PE that opens, seeks, reads and closes a synthetic file."""
-    data = bytearray(make_fixture()) + bytearray(0x600)
+def _make_extended_fixture(imports, path, build_entry):
+    data_size = 0xa00
+    data = bytearray(make_fixture()) + bytearray(data_size - 0x200)
     struct.pack_into("<H", data, 0x86, 3)  # section count
     struct.pack_into("<I", data, 0x98 + 56, 0x4000)
-    struct.pack_into("<I", data, 0x1b8, 0x800)  # .data virtual size
-    struct.pack_into("<I", data, 0x1c0, 0x800)  # .data raw size
+    struct.pack_into("<I", data, 0x1b8, data_size)  # .data virtual size
+    struct.pack_into("<I", data, 0x1c0, data_size)  # .data raw size
 
     def position(rva):
         return rva - 0x2000 + 0x400
 
-    path = "D:\\sample.bin\0".encode("utf-16-le")
     readonly_offset = len(data)
     data.extend(path.ljust(0x200, b"\0"))
     struct.pack_into("<8sIIIIIIHHI", data, 0x1d8, b".rdata", 0x200, 0x3000, 0x200,
                      readonly_offset, 0, 0, 0, 0, 0x40000040)
     groups = {}
-    for dll, symbol in file_symbols:
+    for dll, symbol in imports:
         groups.setdefault(dll, []).append(symbol)
-    groups["api-ms-win-core-errorhandling-l1-1-0.dll"] = ["GetLastError"]
-    struct.pack_into("<II", data, 0x98 + 120, 0x2400, (len(groups) + 1) * 20)
-    cursor = 0x2480
+    directory_size = (len(groups) + 1) * 20
+    struct.pack_into("<II", data, 0x98 + 120, 0x2400, directory_size)
+    cursor = 0x2400 + directory_size
     slots = {}
 
     def allocate(content, alignment=1):
@@ -85,7 +84,7 @@ def make_file_fixture(file_symbols):
         cursor = (cursor + alignment - 1) & ~(alignment - 1)
         rva = cursor
         cursor += len(content)
-        if cursor > 0x2800:
+        if cursor > 0x2000 + data_size:
             raise ValueError("Synthetic PE import area overflow")
         data[position(rva):position(cursor)] = content
         return rva
@@ -111,6 +110,22 @@ def make_file_fixture(file_symbols):
     def call(name):
         relative("ff 15", slots[name])
 
+    build_entry(emit, relative, call)
+    start = 0x240
+    if start + len(code) > 0x400:
+        raise ValueError("Synthetic PE entry overflow")
+    data[start:start + len(code)] = code
+    return bytes(data)
+
+
+def make_file_fixture(file_symbols):
+    """Generate a PE that opens, seeks, reads and closes a synthetic file."""
+    imports = (*file_symbols, ("api-ms-win-core-errorhandling-l1-1-0.dll", "GetLastError"))
+    path = "D:\\sample.bin\0".encode("utf-16-le")
+    return _make_extended_fixture(imports, path, _file_entry)
+
+
+def _file_entry(emit, relative, call):
     def handle():
         relative("48 8b 0d", 0x2340)
 
@@ -148,8 +163,115 @@ def make_file_fixture(file_symbols):
     relative("89 05", 0x2364)
     call("GetLastError")
     emit("48 83 c4 38 c3")
-    start = 0x240
-    if start + len(code) > 0x400:
-        raise ValueError("Synthetic PE entry overflow")
-    data[start:start + len(code)] = code
-    return bytes(data)
+
+
+def make_thread_fixture(imports):
+    return _make_extended_fixture(imports, b"", _thread_entry)
+
+
+def _thread_entry(emit, relative, call):
+    # The call frame provides shadow space and two stack-resident locals.
+    emit("48 83 ec 38")
+    call("GetCurrentThreadId")
+    relative("89 05", 0x2340)
+    call("TlsAlloc")
+    emit("89 44 24 20 89 c1 48 8d 54 24 28")
+    relative("48 89 15", 0x2348)
+    call("TlsSetValue")
+    emit("8b 4c 24 20")
+    call("TlsGetValue")
+    relative("48 89 05", 0x2350)
+    emit("8b 4c 24 20")
+    call("TlsFree")
+
+    call("GetProcessHeap")
+    emit("48 89 44 24 20 48 89 c1 ba 08 00 00 00 41 b8 10 00 00 00")
+    call("HeapAlloc")
+    emit("48 85 c0 75 05 48 83 c4 38 c3")  # Return early on allocation failure.
+    emit("48 89 44 24 28 48 8b 08")
+    relative("48 89 0d", 0x2358)
+    emit("48 89 c1")
+    call("QueryPerformanceFrequency")
+    emit("48 8b 44 24 28 48 8b 00")
+    relative("48 89 05", 0x2360)
+    emit("48 8b 4c 24 20 31 d2 4c 8b 44 24 28")
+    call("HeapFree")
+    relative("89 05", 0x2368)
+    call("GetTickCount64")
+    relative("48 89 05", 0x2370)
+    relative("48 8d 0d", 0x2378)
+    call("GetSystemTimeAsFileTime")
+    relative("48 8d 0d", 0x2380)
+    call("GetSystemTimePreciseAsFileTime")
+    emit("b9 20 00 00 00 31 d2")  # Size 32, default CPU attributes.
+    call("XMemAllocDefault")
+    emit("48 85 c0 75 05 48 83 c4 38 c3")
+    emit("c7 00 52 49 4b 4f 8b 10")  # Store and read a dword in the Xbox allocation.
+    relative("89 15", 0x2388)
+    emit("48 89 c1 31 d2")
+    call("XMemFreeDefault")
+    emit("b9 20 00 00 00 ba 01 00 00 00")
+    call("XMemAllocDefault")  # Reject unverified attributes.
+    relative("48 89 05", 0x2390)
+    call("GetLastError")
+    relative("89 05", 0x2398)
+    emit("31 c0 48 83 c4 38 c3")
+
+
+STORAGE_FACTORY_IMPORT = ("xcrdapi.dll", "DStorageGetFactory")
+
+
+def make_storage_fixture():
+    path = "D:\\fixture.bin\0".encode("utf-16-le")
+    marker = b"RikoStorageTest!"  # Original synthetic interface marker.
+    return _make_extended_fixture((STORAGE_FACTORY_IMPORT,), path.ljust(0x40, b"\0") + marker, _storage_entry)
+
+
+def _storage_entry(emit, relative, call):
+    emit("48 83 ec 28")
+    relative("48 8d 0d", 0x3040)
+    relative("48 8d 15", 0x3000)  # An output pointer in read-only .rdata.
+    call("DStorageGetFactory")
+    relative("89 05", 0x2340)
+    relative("48 8d 0d", 0x3050)  # An unsupported interface.
+    relative("48 8d 15", 0x2348)
+    call("DStorageGetFactory")
+    relative("89 05", 0x2344)
+    relative("48 8d 0d", 0x3040)
+    relative("48 8d 15", 0x2350)
+    call("DStorageGetFactory")
+    emit("85 c0 74 05 48 83 c4 28 c3")  # Return the HRESULT on failure.
+
+    relative("48 8b 0d", 0x2350)  # Factory this pointer.
+    relative("48 8d 15", 0x3000)
+    emit("45 31 c0")  # Fixture OpenFile accepts a null interface marker.
+    relative("4c 8d 0d", 0x2358)
+    emit("48 8b 01 ff 50 18")  # Factory vtable OpenFile.
+    emit("85 c0 74 05 48 83 c4 28 c3")
+    relative("48 8b 0d", 0x2350)
+    relative("48 8d 15", 0x2380)
+    emit("45 31 c0")
+    relative("4c 8d 0d", 0x2360)
+    emit("48 8b 01 ff 50 50")  # CreateQueue.
+    emit("85 c0 74 05 48 83 c4 28 c3")
+    relative("48 8b 0d", 0x2350)
+    emit("ba 01 00 00 00 45 31 c0 45 31 c9")
+    relative("48 8d 05", 0x2368)
+    emit("48 89 44 24 20 48 8b 01 ff 50 28")  # CreateStatusArray.
+    emit("85 c0 74 05 48 83 c4 28 c3")
+
+    relative("48 8b 05", 0x2358)
+    relative("48 89 05", 0x23c0)  # Request source is the COM file pointer.
+    relative("48 8b 0d", 0x2360)
+    relative("48 8d 15", 0x23a0)
+    emit("48 8b 01 ff 50 18")  # EnqueueRequest.
+    relative("48 8b 0d", 0x2358)
+    emit("48 8b 01 ff 50 10")  # Release the caller's file reference.
+    relative("89 05", 0x2370)
+    relative("48 8b 0d", 0x2360)
+    relative("48 8b 15", 0x2368)
+    emit("45 31 c0 48 8b 01 ff 50 20")  # EnqueueStatus.
+    relative("48 8b 0d", 0x2360)
+    emit("48 8b 01 ff 50 30")  # Submit.
+    relative("48 8b 0d", 0x2368)
+    emit("31 d2 48 8b 01 ff 50 20 48 83 c4 28 c3")  # Status HRESULT.

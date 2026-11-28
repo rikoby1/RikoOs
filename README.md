@@ -46,13 +46,13 @@ The build recipe writes an ISO and SHA-256 checksum under `os/build-*/`. Test th
 
 | Area | Result | Scope |
 | --- | --- | --- |
-| Runtime and shader formats | 66 Python tests passed, 1 Linux-specific test skipped, and 6 compiled gateway tests passed on Windows | Synthetic mapped PE with ordered TLS and Win32 IAT binding, five read-only file calls through the native gateway, confined storage, shader containers and descriptor tables |
+| Runtime and shader formats | 68 Python tests passed, 1 Linux-specific test skipped, and 10 compiled gateway tests passed on Windows | Synthetic mapped PE with ordered TLS and Win32 IAT binding, typed file and time imports, scoped heap and TLS, and DirectStorage reads from an original PE into mapped guest memory, shader containers and descriptor tables |
 | Host probe | 3 tests passed | Synthetic package inventory and probe behavior. A local Windows probe also confirmed both GPUs and sampled USB I/O |
 | Live-system components | 10 tests passed | Windows-hosted storage policy fixtures, Tk, PCM and controller events. Linux boot and physical devices remain open |
 | Vulkan | 12,288 matching pixels per GPU, zero validation errors, 3,456 differences detected in the wrong-shader control | Synthetic textured triangle with separate texture and sampler descriptors on Radeon and RTX 3050 under Windows |
 | RDNA2 lowering probe | 12,288 matching pixels per GPU, zero validation errors, 1,728 differences for alternate ISA input and 3,456 for the wrong descriptor element | Original DXContainer fixture through selected RDNA2 scalar and vector operations, SPIR-V and Vulkan on Windows |
 
-Open issues include Linux execution verification, binding the native runtime to a game title, lazy delay-load dispatch, BCPack, full xmem semantics, Xbox shader instruction and resource coverage, physical Linux drivers, game audio and controls, and game save/load. There are no verified gameplay FPS figures.
+Open issues include Linux execution verification, binding the native runtime to a game title, static TLS through GS, lazy delay-load dispatch, game-facing DirectStorage interface verification, BCPack, full XMem attributes, Xbox shader instruction and resource coverage, physical Linux drivers, game audio and controls, and game save/load. There are no verified gameplay FPS figures.
 
 RikoOS Native source is available under the [MIT License](LICENSE).
 

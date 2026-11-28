@@ -3,6 +3,7 @@
 
 mod native_files;
 mod native_storage;
+mod native_thread;
 mod native_win32;
 
 type HostDispatch = extern "C" fn(u32, u64, u64, u64, u64, u64, u64) -> u32;
@@ -145,10 +146,10 @@ pub extern "C" fn riko_fixture_import() -> usize {
 
 #[no_mangle]
 pub extern "C" fn riko_win32_export(id: u32) -> usize {
-    if id <= 6 {
-        native_win32::address(id)
-    } else {
-        native_files::address(id)
+    match id {
+        1..=6 | 19..=21 => native_win32::address(id),
+        7..=11 => native_files::address(id),
+        _ => native_thread::address(id),
     }
 }
 
@@ -181,16 +182,100 @@ pub unsafe extern "C" fn riko_start_mapped_fixture(
     let Some(end) = begin.checked_add(writable_size) else {
         return 0x8007_0057;
     };
-    native_win32::with_writable(begin, end, || {
-        native_files::with_dispatch(files, || {
-            // The caller checks all RVAs against the sealed mapping before entry.
-            for &rva in unsafe { std::slice::from_raw_parts(callbacks, count) } {
-                let attach: extern "win64" fn(usize, u32, usize) =
-                    unsafe { std::mem::transmute(base + rva) };
-                attach(base, PROCESS_ATTACH, 0);
-            }
-            let start: extern "win64" fn() -> u32 = unsafe { std::mem::transmute(base + entry) };
-            start()
+    native_thread::scope(|| {
+        native_win32::with_writable(begin, end, || {
+            native_files::with_dispatch(files, || {
+                // The caller checks all RVAs against the sealed mapping before entry.
+                for &rva in unsafe { std::slice::from_raw_parts(callbacks, count) } {
+                    let attach: extern "win64" fn(usize, u32, usize) =
+                        unsafe { std::mem::transmute(base + rva) };
+                    attach(base, PROCESS_ATTACH, 0);
+                }
+                let start: extern "win64" fn() -> u32 =
+                    unsafe { std::mem::transmute(base + entry) };
+                start()
+            })
         })
+    })
+}
+
+/// Runs a sealed fixture on a dedicated host thread with an OS-managed stack.
+///
+/// # Safety
+/// The same mapping and callback rules as riko_start_mapped_fixture apply. The
+/// optional dispatcher must support calls from the worker thread.
+#[no_mangle]
+pub unsafe extern "C" fn riko_start_threaded_fixture(
+    base: usize,
+    entry: usize,
+    callbacks: *const usize,
+    count: usize,
+    files: Option<native_files::FileDispatch>,
+    writable_rva: usize,
+    writable_size: usize,
+    stack_size: usize,
+) -> u32 {
+    if callbacks.is_null() || count > 64 || !(256 * 1024..=16 * 1024 * 1024).contains(&stack_size) {
+        return 0x8007_0057;
+    }
+    let callbacks = unsafe { std::slice::from_raw_parts(callbacks, count) }.to_vec();
+    std::thread::Builder::new()
+        .stack_size(stack_size)
+        .spawn(move || unsafe {
+            riko_start_mapped_fixture(
+                base,
+                entry,
+                callbacks.as_ptr(),
+                callbacks.len(),
+                files,
+                writable_rva,
+                writable_size,
+            )
+        })
+        .and_then(|thread| {
+            thread
+                .join()
+                .map_err(|_| std::io::Error::other("Guest worker panicked"))
+        })
+        .unwrap_or(0x8000_4005)
+}
+
+#[no_mangle]
+pub extern "C" fn riko_probe_guest_thread() -> u32 {
+    u32::from(native_thread::scope(native_thread::probe))
+}
+
+#[no_mangle]
+pub extern "C" fn riko_fixture_factory_export() -> usize {
+    native_storage::fixture_factory_export()
+}
+
+/// # Safety
+/// Only for the sealed storage PE fixture. path_rva must point to exactly the
+/// fixture's 15 UTF-16 code units, and iid_rva to its fixture interface marker.
+#[no_mangle]
+pub unsafe extern "C" fn riko_start_storage_fixture(
+    base: usize,
+    entry: usize,
+    dispatch: HostDispatch,
+    path_rva: usize,
+    iid_rva: usize,
+    writable_rva: usize,
+    writable_size: usize,
+) -> u32 {
+    let (Some(path), Some(iid)) = (base.checked_add(path_rva), base.checked_add(iid_rva)) else {
+        return 0x8007_0057;
+    };
+    native_storage::with_mapped_factory(dispatch, path, iid, || unsafe {
+        let no_callbacks = [];
+        riko_start_mapped_fixture(
+            base,
+            entry,
+            no_callbacks.as_ptr(),
+            0,
+            None,
+            writable_rva,
+            writable_size,
+        )
     })
 }

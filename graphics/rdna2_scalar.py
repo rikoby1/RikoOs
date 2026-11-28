@@ -5,6 +5,18 @@ Encodings follow AMD's RDNA 2 ISA manual, SOP1/SOP2/SOPP.
 import struct
 
 
+# SOP2 bitwise instructions write SCC from the nonzero result.
+BITWISE_SOP2 = {
+    0x87000000: "{lhs} & {rhs}",  # S_AND_B32
+    0x88000000: "{lhs} | {rhs}",  # S_OR_B32
+    0x89000000: "{lhs} ^ {rhs}",  # S_XOR_B32
+    0x8f000000: "{lhs} << ({rhs} & 31u)",  # S_LSHL_B32
+    0x90000000: "{lhs} >> ({rhs} & 31u)",  # S_LSHR_B32
+    0x91000000: "uint(int({lhs}) >> ({rhs} & 31u))",  # S_ASHR_I32
+}
+SCALAR_SOP2 = {*BITWISE_SOP2, 0x80000000, 0x80800000, 0x85000000, 0x93800000, 0x94000000}
+
+
 class UnsupportedInstruction(ValueError):
     pass
 
@@ -91,6 +103,7 @@ def lower(code, *, output="s0", input_sgprs=()):
         if destination > 105:
             raise UnsupportedInstruction(f"Unsupported scalar destination at dword {index}")
         declaration = "" if destination in initialized else "uint "
+        scalar_op = word & 0xff800000
         if word & 0xff80ff00 == 0xbe800300:  # S_MOV_B32
             statements.append(f"{declaration}s{destination} = {source(word & 255)};")
         elif word & 0xff80ffff == 0xb900f814 and scratch_written:  # S_GETREG_B32, flat scratch low
@@ -98,15 +111,29 @@ def lower(code, *, output="s0", input_sgprs=()):
         elif word & 0xff800000 == 0xb0000000:  # S_MOVK_I32
             value = ((word & 0xffff) ^ 0x8000) - 0x8000
             statements.append(f"{declaration}s{destination} = 0x{value & 0xffffffff:08x}u;")
-        elif word & 0xff800000 in (0x80000000, 0x93800000, 0x94000000):
+        elif scalar_op in SCALAR_SOP2:
             lhs, rhs = word & 255, (word >> 8) & 255
             lhs_text = source(lhs)
             rhs_text = lhs_text if lhs == rhs == 255 else source(rhs)
-            scalar_op = word & 0xff800000
+            if scalar_op == 0x85000000:  # S_CSELECT_B32 preserves SCC
+                if not carry_written:
+                    raise UnsupportedInstruction(f"Uninitialized SCC at dword {index}")
+                statements.append(f"{declaration}s{destination} = scc != 0u ? {lhs_text} : {rhs_text};")
+                initialized.add(destination)
+                continue
             if scalar_op == 0x80000000:  # S_ADD_U32
                 temporary = f"sum{index}"
                 statements.append(f"uint {temporary} = {lhs_text} + {rhs_text};")
                 condition = f"{temporary} < {lhs_text}"
+            elif scalar_op == 0x80800000:  # S_SUB_U32
+                temporary = f"diff{index}"
+                statements.append(f"uint {temporary} = {lhs_text} - {rhs_text};")
+                condition = f"{lhs_text} < {rhs_text}"
+            elif scalar_op in BITWISE_SOP2:
+                temporary = f"bits{index}"
+                result = BITWISE_SOP2[scalar_op].format(lhs=lhs_text, rhs=rhs_text)
+                statements.append(f"uint {temporary} = {result};")
+                condition = f"{temporary} != 0u"
             else:  # S_BFE_U32 / S_BFE_I32
                 temporary = f"field{index}"
                 offset, width = f"lo{index}", f"width{index}"

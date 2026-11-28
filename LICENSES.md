@@ -14,3 +14,5 @@ RikoOS Native's original source and documentation are licensed under the [MIT Li
 | Shader formats and opcodes | XCL (GPL-2.0-only) technical notes informed observed container field positions. The implementation and synthetic fixtures are original. No XCL source, upstream fixtures, or game shaders are distributed. [LLVM DXContainer](https://llvm.org/docs/DirectX/DXContainer.html) · [AMD RDNA 2 ISA](https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/instruction-set-architectures/rdna2-shader-instruction-set-architecture.pdf) |
 
 The source review found no vendored dependency trees or third-party binary payloads. References and package names do not grant ownership over external code, games, console system files or trademarks.
+
+The local XCL revision `b49be183` (GPL-2.0-only) served as an ABI reference for the argument shapes of two XMem functions. The RikoOS implementation uses its own bounded allocator and contains no XCL implementation code.

@@ -19,13 +19,44 @@ FILE_SYMBOLS = (
     (HANDLE_API, "CloseHandle"),
 )
 
-def win32_bindings(lookup, *, files=False):
+THREAD_SYMBOLS = (
+    ("api-ms-win-core-processthreads-l1-1-0.dll", "TlsAlloc"),
+    ("api-ms-win-core-processthreads-l1-1-0.dll", "TlsGetValue"),
+    ("api-ms-win-core-processthreads-l1-1-0.dll", "TlsSetValue"),
+    ("api-ms-win-core-processthreads-l1-1-0.dll", "TlsFree"),
+    ("api-ms-win-core-heap-l1-1-0.dll", "GetProcessHeap"),
+    ("api-ms-win-core-heap-l1-1-0.dll", "HeapAlloc"),
+    ("api-ms-win-core-heap-l1-1-0.dll", "HeapFree"),
+)
+
+
+TIME_SYMBOLS = (
+    ("api-ms-win-core-sysinfo-l1-1-0.dll", "GetTickCount64"),
+    ("api-ms-win-core-sysinfo-l1-1-0.dll", "GetSystemTimeAsFileTime"),
+    ("api-ms-win-core-sysinfo-l1-2-0.dll", "GetSystemTimePreciseAsFileTime"),
+)
+
+
+XMEM_SYMBOLS = (
+    ("xmem.dll", "XMemAllocDefault"),
+    ("xmem.dll", "XMemFreeDefault"),
+)
+
+
+def win32_bindings(lookup, *, files=False, thread=False, xmem=False):
     """Convert the native export IDs into named IAT targets."""
     bindings = {}
-    symbols = WIN32_SYMBOLS + FILE_SYMBOLS if files else WIN32_SYMBOLS
-    for index, key in enumerate(symbols, 1):
-        address = lookup(index)
-        if type(address) is not int or not 0 < address < 1 << 64:
-            raise ValueError(f"Native runtime export missing: {key[1]}")
-        bindings[key] = address
+    groups = [(1, WIN32_SYMBOLS), (19, TIME_SYMBOLS)]
+    if files:
+        groups.append((7, FILE_SYMBOLS))
+    if thread:
+        groups.append((12, THREAD_SYMBOLS))
+    if xmem:
+        groups.append((22, XMEM_SYMBOLS))
+    for start, symbols in groups:
+        for index, key in enumerate(symbols, start):
+            address = lookup(index)
+            if type(address) is not int or not 0 < address < 1 << 64:
+                raise ValueError(f"Native runtime export missing: {key[1]}")
+            bindings[key] = address
     return bindings

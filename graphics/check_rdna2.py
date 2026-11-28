@@ -1,0 +1,56 @@
+"""Run the scalar lowering probes using the Vulkan renderer."""
+import json
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import tempfile
+
+from .check import BUILD, build, environment
+from .fixture_shader import make_container
+from .rdna2_scalar import probe_fragment
+from .shader_container import extract_native_stages
+
+
+def compile_probe(folder, addend):
+    # Literal NOP, instruction prefetch hint, scalar move and add, end program.
+    isa = struct.pack("<8I", 0xd5800000, 255 << 18, 0xbf810000, 0xbfa00002, 0xbe8103ff, 1,
+                      0x80000001 | ((128 + addend) << 8), 0xbf810000)
+    source = folder / "probe.frag"
+    stage, = extract_native_stages(make_container(isa))
+    source.write_text(probe_fragment(stage.code), encoding="utf-8")
+    module = folder / "scene.frag.spv"
+    subprocess.run(["glslc", "--target-env=vulkan1.1", source, "-o", module], check=True)
+    subprocess.run(["spirv-val", "--target-env", "vulkan1.1", module], check=True)
+    shutil.copyfile(BUILD / "scene.vert.spv", folder / "scene.vert.spv")
+
+
+def main():
+    binary = build()
+    with tempfile.TemporaryDirectory() as directory:
+        folder = Path(directory)
+        compile_probe(folder, 1)
+        correct = subprocess.run([binary, folder, "on"], text=True, capture_output=True, timeout=120)
+        fields = [line.split("\t") for line in correct.stdout.splitlines() if line.startswith("raster\t")]
+        if correct.returncode or not fields or any(int(row[5]) for row in fields):
+            raise RuntimeError(correct.stdout + correct.stderr)
+        if "validation_errors\t0" not in correct.stdout.splitlines():
+            raise RuntimeError("Missing clean Vulkan validation result")
+        compile_probe(folder, 2)
+        changed = subprocess.run([binary, folder, "on", fields[0][1]],
+                                 text=True, capture_output=True, timeout=60)
+        raster = next((line.split("\t") for line in changed.stdout.splitlines() if line.startswith("raster\t")), [])
+        if changed.returncode != 1 or "Raster output differs" not in changed.stderr or not raster or not int(raster[5]):
+            raise RuntimeError("Changing the RDNA2 input failed to change pixels: " + changed.stderr)
+        print(json.dumps({
+            "environment": environment(),
+            "scope": "synthetic DXBC/XDAT to RDNA2 scalar fragment probe",
+            "devices": [{"name": row[2], "checked_pixels": 12288, "different_pixels": int(row[5])}
+                        for row in fields],
+            "validation_errors": 0,
+            "changed_input": {"device": raster[2], "different_pixels": int(raster[5])},
+        }, ensure_ascii=True))
+
+
+if __name__ == "__main__":
+    main()

@@ -20,11 +20,12 @@ python -m runtime.check_native_gateway -v
 python -m unittest discover -s probe -v
 python -m unittest discover -s os -v
 python graphics/check.py
+python -m graphics.check_rdna2
 ```
 
 Run the GPU command before the OS suite to exercise the console's real GPU action. Environment-dependent tests can skip when Tk or the compiled renderer is unavailable. To inspect the host, run `python probe/rikoprobe.py --output hardware-report.json`. Keep raw reports local.
 
-The native gateway test requires x86-64 and `rustc` with a working host linker. It compiles a synthetic fixture and runs it against the existing storage queue. Its documented host run is Windows.
+The native gateway test requires x86-64 and `rustc` with a working host linker. It runs an original mapped PE, a Win64/SysV argument probe, and Scarlett-style storage vtables. Its recorded host run is Windows. The Debian build recipe runs the same suite before image creation.
 
 ## Build the Debian Live ISO
 
@@ -41,12 +42,13 @@ The build recipe writes an ISO and SHA-256 checksum under `os/build-*/`. Test th
 
 | Area | Result | Scope |
 | --- | --- | --- |
-| Runtime | 34 Python tests and 2 compiled gateway tests passed on Windows | Synthetic AMD64 PE mapping, imports, DIR64 relocation, TLS initialization, selected host calls, Scarlett storage and saves |
+| Runtime and shader formats | 51 Python tests and 4 compiled gateway tests passed on Windows | Synthetic mapped PE execution, TLS and IAT, storage vtables, physical page budgets, shader containers and saves |
 | Host probe | 3 tests passed | Synthetic package inventory and probe behavior. A local Windows probe also confirmed both GPUs and sampled USB I/O |
 | Live-system components | 10 tests passed | Windows-hosted storage policy fixtures, Tk, PCM and controller events. Linux boot and physical devices remain open |
 | Vulkan | 12,288 matching pixels per GPU, zero validation errors, 3,456 differences detected in the wrong-shader control | Synthetic textured triangle with separate texture and sampler descriptors on Radeon and RTX 3050 under Windows |
+| RDNA2 lowering probe | 12,288 matching pixels per GPU, zero validation errors, 1,872 differences after changing the scalar input | Original DXContainer fixture through RDNA2 scalar lowering, SPIR-V and Vulkan on Windows |
 
-Open issues include invoking native guest entry points and TLS callbacks, lazy delay-load dispatch, the Scarlett call gateway, BCPack and page destinations, Xbox shader translation and descriptor behavior, physical Linux drivers, game audio and controls, and game save/load. There are no verified gameplay FPS figures.
+Open issues include Linux execution verification, binding the native runtime to a game title, lazy delay-load dispatch, BCPack, full xmem semantics, Xbox shader instruction and resource coverage, physical Linux drivers, game audio and controls, and game save/load. There are no verified gameplay FPS figures.
 
 RikoOS Native source is available under the [MIT License](LICENSE).
 

@@ -21,6 +21,10 @@ pub fn with_writable<T>(begin: usize, end: usize, run: impl FnOnce() -> T) -> T 
     run()
 }
 
+extern "win64" fn current_process() -> usize {
+    usize::MAX
+}
+
 extern "win64" fn process_id() -> u32 {
     std::process::id()
 }
@@ -60,6 +64,7 @@ pub fn writable(out: usize, size: usize) -> bool {
             .get()
             .is_some_and(|(begin, end)| out >= begin && last <= end)
     }) || super::native_thread::heap_contains(out, last)
+        || super::native_vmem::writable(out, size)
 }
 
 fn write_integer(out: usize, value: u64) -> i32 {
@@ -174,6 +179,7 @@ pub fn address(id: u32) -> usize {
         19 => ticks_since_boot as extern "win64" fn() -> u64 as usize,
         20 => system_time as extern "win64" fn(usize) as usize,
         21 => precise_system_time as extern "win64" fn(usize) as usize,
+        29 => current_process as extern "win64" fn() -> usize as usize,
         _ => 0,
     }
 }

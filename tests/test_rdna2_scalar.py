@@ -77,3 +77,26 @@ class ScalarTests(unittest.TestCase):
             with self.subTest(opcode=opcode):
                 shader = lower(encode(opcode | 0xa102, 0xbf810000), input_sgprs=(2,))
                 self.assertEqual(shader[1:3], [f"uint bits0 = {expression};", "uint scc = uint(bits0 != 0u);"])
+
+
+    def test_scc_compare_and_nested_forward_branches(self):
+        shader = lower(encode(0xbe800381, 0xbf0480c1, 0xbf840003, 0xbf088002,
+                              0xbf850001, 0xbe800380, 0xbf810000), input_sgprs=(2,))
+        self.assertEqual(shader, [
+            "uint s2 = rdna_input.sgpr[0];",
+            "uint s0 = 1u;", "uint scc = uint(int(0xffffffffu) < int(0u));",
+            "if (scc != 0u) {", "scc = uint(s2 > 0u);",
+            "if (scc == 0u) {", "s0 = 0u;", "}", "}",
+        ])
+
+    def test_branch_must_land_on_an_instruction_and_keep_output_initialized(self):
+        for words, reason in (
+            ((0xbf850001, 0xbe800380, 0xbf810000), "Uninitialized SCC"),
+            ((0xbf008080, 0xbf84ffff, 0xbf810000), "Unsupported SCC branch target"),
+            ((0xbf008080, 0xbf840004, 0xbe800381, 0xbf810000), "Unsupported SCC branch target"),
+            ((0xbf008080, 0xbf840001, 0xbe8003ff, 0x12345678, 0xbf810000), "instruction operand"),
+            ((0xbf008080, 0xbf840001, 0xbe800380, 0xbf810000), "Expected s0"),
+            ((0xbf008080, 0xbf840001, 0xbf850001, 0xbe800381, 0xbf810000), "Unsupported SCC branch target"),
+        ):
+            with self.subTest(words=words), self.assertRaisesRegex(UnsupportedInstruction, reason):
+                lower(encode(*words))

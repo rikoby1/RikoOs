@@ -2,9 +2,13 @@
 #![cfg(target_arch = "x86_64")]
 
 mod native_files;
+mod native_host;
+mod native_static_tls;
 mod native_storage;
 mod native_thread;
+mod native_vmem;
 mod native_win32;
+mod native_xmem;
 
 type HostDispatch = extern "C" fn(u32, u64, u64, u64, u64, u64, u64) -> u32;
 type GuestImport = extern "win64" fn(&FixtureModule, u32, u64, u64, u64, u64, u64, u64) -> u32;
@@ -147,8 +151,10 @@ pub extern "C" fn riko_fixture_import() -> usize {
 #[no_mangle]
 pub extern "C" fn riko_win32_export(id: u32) -> usize {
     match id {
-        1..=6 | 19..=21 => native_win32::address(id),
+        1..=6 | 19..=21 | 29 => native_win32::address(id),
         7..=11 => native_files::address(id),
+        24..=25 | 28 => native_vmem::address(id),
+        26..=27 => native_xmem::address(id),
         _ => native_thread::address(id),
     }
 }
@@ -169,7 +175,7 @@ pub unsafe extern "C" fn riko_start_mapped_fixture(
     entry: usize,
     callbacks: *const usize,
     count: usize,
-    files: Option<native_files::FileDispatch>,
+    files: Option<native_host::HostCall>,
     writable_rva: usize,
     writable_size: usize,
 ) -> u32 {
@@ -182,18 +188,20 @@ pub unsafe extern "C" fn riko_start_mapped_fixture(
     let Some(end) = begin.checked_add(writable_size) else {
         return 0x8007_0057;
     };
-    native_thread::scope(|| {
-        native_win32::with_writable(begin, end, || {
-            native_files::with_dispatch(files, || {
-                // The caller checks all RVAs against the sealed mapping before entry.
-                for &rva in unsafe { std::slice::from_raw_parts(callbacks, count) } {
-                    let attach: extern "win64" fn(usize, u32, usize) =
-                        unsafe { std::mem::transmute(base + rva) };
-                    attach(base, PROCESS_ATTACH, 0);
-                }
-                let start: extern "win64" fn() -> u32 =
-                    unsafe { std::mem::transmute(base + entry) };
-                start()
+    native_vmem::scope(|| {
+        native_thread::scope(|| {
+            native_win32::with_writable(begin, end, || {
+                native_host::with_dispatch(files, || {
+                    // The caller checks all RVAs against the sealed mapping before entry.
+                    for &rva in unsafe { std::slice::from_raw_parts(callbacks, count) } {
+                        let attach: extern "win64" fn(usize, u32, usize) =
+                            unsafe { std::mem::transmute(base + rva) };
+                        attach(base, PROCESS_ATTACH, 0);
+                    }
+                    let start: extern "win64" fn() -> u32 =
+                        unsafe { std::mem::transmute(base + entry) };
+                    start()
+                })
             })
         })
     })
@@ -210,7 +218,7 @@ pub unsafe extern "C" fn riko_start_threaded_fixture(
     entry: usize,
     callbacks: *const usize,
     count: usize,
-    files: Option<native_files::FileDispatch>,
+    files: Option<native_host::HostCall>,
     writable_rva: usize,
     writable_size: usize,
     stack_size: usize,
@@ -258,6 +266,7 @@ pub unsafe extern "C" fn riko_start_storage_fixture(
     base: usize,
     entry: usize,
     dispatch: HostDispatch,
+    host_calls: Option<native_host::HostCall>,
     path_rva: usize,
     iid_rva: usize,
     writable_rva: usize,
@@ -273,9 +282,46 @@ pub unsafe extern "C" fn riko_start_storage_fixture(
             entry,
             no_callbacks.as_ptr(),
             0,
-            None,
+            host_calls,
             writable_rva,
             writable_size,
         )
     })
+}
+
+#[no_mangle]
+pub extern "C" fn riko_probe_static_tls_layout() -> u32 {
+    u32::from(native_static_tls::probe())
+}
+
+/// # Safety
+/// Only for sealed fixture mappings and a readable relocated TLS template.
+/// The TLS index in the image must already contain slot.
+#[cfg(target_os = "linux")]
+#[no_mangle]
+pub unsafe extern "C" fn riko_start_static_tls_fixture(
+    base: usize,
+    entry: usize,
+    callbacks: *const usize,
+    count: usize,
+    template: *const u8,
+    size: usize,
+    slot: usize,
+    alignment: usize,
+    writable_rva: usize,
+    writable_size: usize,
+) -> u32 {
+    unsafe {
+        native_static_tls::execute(template, size, slot, alignment, || {
+            riko_start_mapped_fixture(
+                base,
+                entry,
+                callbacks,
+                count,
+                None,
+                writable_rva,
+                writable_size,
+            )
+        })
+    }
 }

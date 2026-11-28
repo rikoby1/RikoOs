@@ -12,7 +12,7 @@ from .rdna2_scalar import probe_fragment
 from .shader_container import extract_native_stages
 
 
-def compile_probe(folder, addend, texture_element=1):
+def compile_probe(folder, addend, texture_element=1, *, reverse_branch=False):
     # The host supplies s2=2. Signed extraction of bit 31 produces -1.
     # Both extractions contribute to the value sampled by the fragment shader.
     words = (
@@ -22,6 +22,8 @@ def compile_probe(folder, addend, texture_element=1):
         0xbe8503ff, 0x80000000, 0x9405ff05, 0x007f001f, 0x80000500,
         # Borrow when s0 is 1. Save the selected value, exercise shifts and mask.
         0x80868200, 0x85008000, 0x8f008100, 0x90008100, 0x87008300,
+        # If the host SGPR equals 2, branch over the alternate output.
+        0xbf068202, 0xbf840001 if reverse_branch else 0xbf850001, 0xbe800380,
         0x7e020200, 0x34000281, 0x36000083, 0xbf810000,
     )
     isa = struct.pack(f"<{len(words)}I", *words)
@@ -46,8 +48,8 @@ def main():
             raise RuntimeError(correct.stdout + correct.stderr)
         if "validation_errors\t0" not in correct.stdout.splitlines():
             raise RuntimeError("Missing clean Vulkan validation result")
-        def verify_difference(addend, texture_element):
-            compile_probe(folder, addend, texture_element)
+        def verify_difference(addend, texture_element, *, reverse_branch=False):
+            compile_probe(folder, addend, texture_element, reverse_branch=reverse_branch)
             run = subprocess.run([binary, folder, "on", fields[0][1]],
                                  text=True, capture_output=True, timeout=60)
             raster = next((line.split("\t") for line in run.stdout.splitlines() if line.startswith("raster\t")), [])
@@ -57,6 +59,7 @@ def main():
 
         changed_input = verify_difference(2, 1)
         changed_descriptor = verify_difference(1, 0)
+        changed_branch = verify_difference(1, 1, reverse_branch=True)
         if changed_descriptor["different_pixels"] != 3456:
             raise RuntimeError(f"Wrong descriptor affected unexpected pixels: {changed_descriptor}")
         print(json.dumps({
@@ -67,6 +70,7 @@ def main():
             "validation_errors": 0,
             "changed_input": changed_input,
             "changed_descriptor": changed_descriptor,
+            "changed_branch": changed_branch,
         }, ensure_ascii=True))
 
 

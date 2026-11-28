@@ -37,6 +37,7 @@ class Tls:
     zero_fill: int
     index_rva: int
     callbacks: tuple[int, ...]
+    alignment: int = 16
 
 
 @dataclass(frozen=True)
@@ -170,7 +171,11 @@ def _read_tls(read, sections, base, rva, size):
     if not rva or size != 40:
         raise ValueError("Invalid PE TLS directory")
     offset, _ = _backing(sections, rva, size)
-    start, end, index, callbacks, zero_fill, _ = struct.unpack("<QQQQII", read(offset, size))
+    start, end, index, callbacks, zero_fill, characteristics = struct.unpack("<QQQQII", read(offset, size))
+    encoded_alignment = (characteristics >> 20) & 15
+    if encoded_alignment == 15:
+        raise ValueError("Invalid PE TLS alignment")
+    alignment = 1 << (encoded_alignment - 1) if encoded_alignment else 16
     if (start or end) and not base <= start <= end:
         raise ValueError("Invalid PE TLS template range")
     template_size = end - start
@@ -193,7 +198,7 @@ def _read_tls(read, sections, base, rva, size):
             callback_rvas.append(callback)
         else:
             raise ValueError("Missing PE TLS callback terminator")
-    return Tls(start - base if start else None, template_size, zero_fill, index_rva, tuple(callback_rvas))
+    return Tls(start - base if start else None, template_size, zero_fill, index_rva, tuple(callback_rvas), alignment)
 
 
 def read_image(path: Path) -> Image:

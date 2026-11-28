@@ -56,16 +56,21 @@ def make_fixture():
     return bytes(data)
 
 
-def _make_extended_fixture(imports, path, build_entry):
+def _make_extended_fixture(imports, path, build_entry, *, text_size=0x200):
     data_size = 0xa00
-    data = bytearray(make_fixture()) + bytearray(data_size - 0x200)
+    template = make_fixture()
+    data_offset = 0x200 + text_size
+    data = bytearray(template[:0x400].ljust(data_offset, b"\0") + template[0x400:].ljust(data_size, b"\0"))
+    struct.pack_into("<I", data, 0x190, text_size)  # .text virtual size
+    struct.pack_into("<I", data, 0x198, text_size)  # .text raw size
+    struct.pack_into("<I", data, 0x1c4, data_offset)
     struct.pack_into("<H", data, 0x86, 3)  # section count
     struct.pack_into("<I", data, 0x98 + 56, 0x4000)
     struct.pack_into("<I", data, 0x1b8, data_size)  # .data virtual size
     struct.pack_into("<I", data, 0x1c0, data_size)  # .data raw size
 
     def position(rva):
-        return rva - 0x2000 + 0x400
+        return rva - 0x2000 + data_offset
 
     readonly_offset = len(data)
     data.extend(path.ljust(0x200, b"\0"))
@@ -112,7 +117,7 @@ def _make_extended_fixture(imports, path, build_entry):
 
     build_entry(emit, relative, call)
     start = 0x240
-    if start + len(code) > 0x400:
+    if start + len(code) > data_offset:
         raise ValueError("Synthetic PE entry overflow")
     data[start:start + len(code)] = code
     return bytes(data)
@@ -221,14 +226,31 @@ def _thread_entry(emit, relative, call):
 STORAGE_FACTORY_IMPORT = ("xcrdapi.dll", "DStorageGetFactory")
 
 
-def make_storage_fixture():
+def make_storage_fixture(physical_imports=()):
     path = "D:\\fixture.bin\0".encode("utf-16-le")
     marker = b"RikoStorageTest!"  # Original synthetic interface marker.
-    return _make_extended_fixture((STORAGE_FACTORY_IMPORT,), path.ljust(0x40, b"\0") + marker, _storage_entry)
+    def build(emit, relative, call):
+        _storage_entry(emit, relative, call, physical=bool(physical_imports))
+
+    return _make_extended_fixture((STORAGE_FACTORY_IMPORT, *physical_imports),
+                                  path.ljust(0x40, b"\0") + marker, build)
 
 
-def _storage_entry(emit, relative, call):
+def _storage_entry(emit, relative, call, *, physical):
     emit("48 83 ec 28")
+    if physical:
+        # Reject an overlapping output list before reserving two pages.
+        emit("31 c9")
+        relative("48 8d 15", 0x2300)
+        relative("4c 8d 05", 0x2300)
+        call("XMemAllocatePhysicalPages")
+        relative("89 05", 0x2308)
+        emit("31 c9")
+        relative("48 8d 15", 0x2300)
+        relative("4c 8d 05", 0x2310)
+        call("XMemAllocatePhysicalPages")
+        relative("89 05", 0x230c)
+
     relative("48 8d 0d", 0x3040)
     relative("48 8d 15", 0x3000)  # An output pointer in read-only .rdata.
     call("DStorageGetFactory")
@@ -274,4 +296,103 @@ def _storage_entry(emit, relative, call):
     relative("48 8b 0d", 0x2360)
     emit("48 8b 01 ff 50 30")  # Submit.
     relative("48 8b 0d", 0x2368)
-    emit("31 d2 48 8b 01 ff 50 20 48 83 c4 28 c3")  # Status HRESULT.
+    emit("31 d2 48 8b 01 ff 50 20")  # Status HRESULT.
+    if physical:
+        relative("89 05", 0x237c)
+        emit("b9 02 00 00 00")
+        relative("48 8d 15", 0x2310)
+        call("XMemFreePhysicalPages")
+        relative("89 05", 0x2320)
+        emit("b9 02 00 00 00")
+        relative("48 8d 15", 0x2310)
+        call("XMemFreePhysicalPages")  # Freeing the same handles must fail.
+        relative("89 05", 0x2324)
+        relative("8b 05", 0x237c)
+    emit("48 83 c4 28 c3")
+
+
+def make_static_tls_fixture():
+    data = bytearray(make_fixture())
+    # GS:[0x58] -> TLS vector -> module block. RCX is the callback module base.
+    tls_address = "65 48 8b 04 25 58 00 00 00 8b 91 20 20 00 00 48 8b 04 d0"
+    first = bytes.fromhex(tls_address + " c6 40 04 01 c3")
+    second = bytes.fromhex(tls_address + " 80 40 04 02 c3")
+    data[0x200:0x200 + len(first)] = first
+    data[0x220:0x220 + len(second)] = second
+    # Check that the callbacks saw a valid block, in order, before entry.
+    code = bytearray.fromhex("65 48 8b 14 25 58 00 00 00 8b 0d")
+    code += struct.pack("<i", 0x2020 - (0x1040 + len(code) + 4))
+    code += bytes.fromhex(
+        "48 8b 14 ca f6 c2 3f 75 0a 66 83 7a 04 03 75 03 8b 02 c3 31 c0 c3"
+    )
+    data[0x240:0x240 + len(code)] = code
+    struct.pack_into("<I", data, 0x4e4, 7 << 20)  # IMAGE_SCN_ALIGN_64BYTES.
+    return bytes(data)
+
+
+def make_virtual_memory_fixture(imports):
+    return _make_extended_fixture(imports, b"", _virtual_memory_entry, text_size=0x400)
+
+
+def _virtual_memory_entry(emit, relative, call):
+    def query(address_slot, output, result, address_delta=""):
+        call("GetCurrentProcess")
+        emit("48 89 c1")
+        relative("48 8b 15", address_slot)
+        emit(address_delta)
+        relative("4c 8d 05", output)
+        emit("41 b9 30 00 00 00")
+        call("VirtualQueryEx")
+        relative("89 05", result)
+
+    emit("48 83 ec 28")
+    emit("31 c9 ba 00 20 00 00 41 b8 00 20 00 00 41 b9 04 00 00 00")
+    call("VirtualAlloc")  # Reserve two pages.
+    emit("48 85 c0 75 05 48 83 c4 28 c3")
+    relative("48 89 05", 0x2340)
+    query(0x2340, 0x2380, 0x237c)
+
+    relative("48 8b 0d", 0x2340)
+    call("QueryPerformanceFrequency")
+    relative("89 05", 0x2350)  # Reserved memory cannot receive a host write.
+    relative("48 8b 0d", 0x2340)
+    emit("48 81 c1 01 10 00 00 ba 08 00 00 00 41 b8 00 10 00 00 41 b9 04 00 00 00")
+    call("VirtualAlloc")  # Commit only the second page from an unaligned address.
+    emit("48 85 c0 75 05 48 83 c4 28 c3")
+    relative("48 89 05", 0x2348)
+    query(0x2348, 0x23b0, 0x23e0, "48 ff c2")
+
+    relative("48 8b 0d", 0x2348)
+    call("QueryPerformanceFrequency")
+    relative("89 05", 0x2354)
+    relative("48 8b 0d", 0x2348)
+    emit("48 8b 01")
+    relative("48 89 05", 0x2358)
+
+    relative("48 8b 0d", 0x2348)
+    emit("ba 00 10 00 00 41 b8 00 40 00 00")
+    call("VirtualFree")
+    relative("89 05", 0x2360)
+    relative("48 8b 0d", 0x2348)
+    call("QueryPerformanceFrequency")
+    relative("89 05", 0x2364)
+
+    relative("48 8b 0d", 0x2348)
+    emit("ba 00 10 00 00 41 b8 00 10 00 00 41 b9 04 00 00 00")
+    call("VirtualAlloc")
+    emit("48 85 c0 75 05 48 83 c4 28 c3 48 8b 00")
+    relative("48 89 05", 0x2368)  # Recommitting must yield zero-filled data.
+    relative("48 8b 0d", 0x2348)
+    emit("31 d2 41 b8 00 80 00 00")
+    call("VirtualFree")  # Only the reservation base can be released.
+    relative("89 05", 0x2370)
+
+    relative("48 8b 0d", 0x2340)
+    emit("31 d2 41 b8 00 80 00 00")
+    call("VirtualFree")
+    relative("89 05", 0x2374)
+    relative("48 8b 0d", 0x2348)
+    call("QueryPerformanceFrequency")
+    relative("89 05", 0x2378)
+    query(0x2340, 0x2380, 0x23e4)
+    emit("31 c0 48 83 c4 28 c3")

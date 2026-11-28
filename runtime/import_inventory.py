@@ -5,7 +5,8 @@ import json
 from pathlib import Path
 
 from .guest import SystemCalls
-from .native_exports import FILE_SYMBOLS, THREAD_SYMBOLS, TIME_SYMBOLS, WIN32_SYMBOLS, XMEM_SYMBOLS
+from .native_exports import (CURRENT_PROCESS_SYMBOL, FILE_SYMBOLS, PHYSICAL_SYMBOLS, THREAD_SYMBOLS,
+                             TIME_SYMBOLS, VMEM_QUERY_SYMBOL, VMEM_SYMBOLS, WIN32_SYMBOLS, XMEM_SYMBOLS)
 from .pe_image import read_image
 
 LIBRARIES = {
@@ -36,10 +37,11 @@ def summarize(imports):
     counts = Counter(category(item.dll) for item in imports)
     dll_counts = Counter(category(dll) for dll in {i.dll.lower() for i in imports})
     covered = SystemCalls(None).exports
-    native_exports = set(WIN32_SYMBOLS + TIME_SYMBOLS)
+    native_exports = set(WIN32_SYMBOLS + TIME_SYMBOLS + (CURRENT_PROCESS_SYMBOL,))
     file_exports = set(FILE_SYMBOLS)
     thread_exports = set(THREAD_SYMBOLS)
-    xmem_exports = set(XMEM_SYMBOLS)
+    xmem_exports = set(XMEM_SYMBOLS + PHYSICAL_SYMBOLS)
+    vmem_exports = set(VMEM_SYMBOLS + (VMEM_QUERY_SYMBOL,))
     native_counts = Counter(category(i.dll) for i in imports if (i.dll.lower(), i.symbol) in native_exports)
     return {
         "categories": {key: {"imports": count, "dlls": dll_counts[key],
@@ -48,6 +50,7 @@ def summarize(imports):
         "synthetic_system_calls": sum((i.dll.lower(), i.symbol) in covered for i in imports),
         "native_thread_candidates": sum((i.dll.lower(), i.symbol) in thread_exports for i in imports),
         "native_xmem_candidates": sum((i.dll.lower(), i.symbol) in xmem_exports for i in imports),
+        "native_vmem_candidates": sum((i.dll.lower(), i.symbol) in vmem_exports for i in imports),
         "native_file_candidates": sum((i.dll.lower(), i.symbol) in file_exports for i in imports),
     }
 

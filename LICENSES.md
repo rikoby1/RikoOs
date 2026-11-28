@@ -15,4 +15,4 @@ RikoOS Native's original source and documentation are licensed under the [MIT Li
 
 The source review found no vendored dependency trees or third-party binary payloads. References and package names do not grant ownership over external code, games, console system files or trademarks.
 
-The local XCL revision `b49be183` (GPL-2.0-only) served as an ABI reference for the argument shapes of two XMem functions. The RikoOS implementation uses its own bounded allocator and contains no XCL implementation code.
+The local XCL revision `b49be183` (GPL-2.0-only) served as an ABI reference for the argument shapes of default CPU allocation and logical physical-page XMem calls. The RikoOS implementation uses its own bounded allocator and contains no XCL implementation code.

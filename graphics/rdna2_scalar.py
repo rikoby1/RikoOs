@@ -1,6 +1,6 @@
-"""Straight-line RDNA2 scalar lowering for a synthetic Vulkan reference shader.
+"""RDNA2 scalar and forward conditional lowering for a synthetic Vulkan reference shader.
 
-Encodings follow AMD's RDNA 2 ISA manual, SOP1/SOP2/SOPP.
+Encodings follow AMD's RDNA 2 ISA manual, SOP1/SOP2/SOPC/SOPP.
 """
 import struct
 
@@ -15,6 +15,8 @@ BITWISE_SOP2 = {
     0x91000000: "uint(int({lhs}) >> ({rhs} & 31u))",  # S_ASHR_I32
 }
 SCALAR_SOP2 = {*BITWISE_SOP2, 0x80000000, 0x80800000, 0x85000000, 0x93800000, 0x94000000}
+
+COMPARE_SOPC = ("==", "!=", ">", ">=", "<", "<=")
 
 
 class UnsupportedInstruction(ValueError):
@@ -34,9 +36,33 @@ def lower(code, *, output="s0", input_sgprs=()):
     statements = [f"uint s{reg} = rdna_input.sgpr[{slot}];" for slot, reg in enumerate(input_sgprs)]
     carry_written = False
     scratch_written = False
+    branches = []
     if output not in ("s0", "v0"):
         raise ValueError("Unsupported probe output")
     for index, word in words:
+        while branches and index == branches[-1][0]:
+            # Only pre-branch values are definitely initialized on both paths.
+            _, initialized, vectors, scratch_written = branches.pop()
+            statements.append("}")
+        if branches and index > branches[-1][0]:
+            raise UnsupportedInstruction(f"SCC branch targets an instruction operand before dword {index}")
+
+        branch = word & 0xffff0000
+        if branch in (0xbf840000, 0xbf850000):
+            if not carry_written:
+                raise UnsupportedInstruction(f"Uninitialized SCC at dword {index}")
+            displacement = ((word & 0xffff) ^ 0x8000) - 0x8000
+            target = index + 1 + displacement
+            if displacement < 0 or target >= len(code) // 4 or (branches and target > branches[-1][0]):
+                raise UnsupportedInstruction(f"Unsupported SCC branch target at dword {index}")
+            if displacement:
+                if len(branches) == 32:
+                    raise UnsupportedInstruction("SCC branch nesting exceeds 32 levels")
+                branches.append((target, initialized.copy(), vectors.copy(), scratch_written))
+                # Execute the fallthrough block when the guest jump is not taken.
+                comparison = "!=" if branch == 0xbf840000 else "=="
+                statements.append(f"if (scc {comparison} 0u) {{")
+            continue
         if word & 0xffff0000 == 0xd5800000:  # V_NOP, VOP3 encoding
             extension = next(words, None)
             if extension is None:
@@ -49,7 +75,7 @@ def lower(code, *, output="s0", input_sgprs=()):
             # The source GPU's instruction-cache mode has no shader-visible result.
             continue
         if word == 0xbf810000:  # S_ENDPGM
-            if 0 not in (initialized if output == "s0" else vectors) or next(words, None) is not None:
+            if branches or 0 not in (initialized if output == "s0" else vectors) or next(words, None) is not None:
                 raise UnsupportedInstruction(f"Expected {output} output and a final S_ENDPGM")
             return statements
 
@@ -68,6 +94,21 @@ def lower(code, *, output="s0", input_sgprs=()):
                     raise UnsupportedInstruction("Truncated RDNA2 literal")
                 return f"0x{value[1]:08x}u"
             raise UnsupportedInstruction(f"Unsupported or uninitialized scalar source at dword {index}")
+
+        if word & 0xff800000 == 0xbf000000:  # SOPC comparisons
+            opcode = (word >> 16) & 127
+            if opcode >= 2 * len(COMPARE_SOPC):
+                raise UnsupportedInstruction(f"Unsupported SOPC opcode {opcode:#x} at dword {index}")
+            lhs, rhs = word & 255, (word >> 8) & 255
+            lhs_text = source(lhs)
+            rhs_text = lhs_text if lhs == rhs == 255 else source(rhs)
+            if 2 <= opcode < 6:
+                lhs_text, rhs_text = f"int({lhs_text})", f"int({rhs_text})"
+            operation = COMPARE_SOPC[opcode % len(COMPARE_SOPC)]
+            decl = "" if carry_written else "uint "
+            statements.append(f"{decl}scc = uint({lhs_text} {operation} {rhs_text});")
+            carry_written = True
+            continue
 
         if word == 0xba80f814:  # S_SETREG_IMM32_B32 flat scratch low, offset 0, width 32
             literal = source(255)

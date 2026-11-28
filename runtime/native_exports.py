@@ -43,16 +43,34 @@ XMEM_SYMBOLS = (
 )
 
 
-def win32_bindings(lookup, *, files=False, thread=False, xmem=False):
+VMEM_SYMBOLS = (
+    ("api-ms-win-core-memory-l1-1-0.dll", "VirtualAlloc"),
+    ("api-ms-win-core-memory-l1-1-0.dll", "VirtualFree"),
+)
+
+
+PHYSICAL_SYMBOLS = (
+    ("xmem.dll", "XMemAllocatePhysicalPages"),
+    ("xmem.dll", "XMemFreePhysicalPages"),
+)
+
+
+VMEM_QUERY_SYMBOL = ("api-ms-win-core-memory-l1-1-0.dll", "VirtualQueryEx")
+CURRENT_PROCESS_SYMBOL = ("api-ms-win-core-processthreads-l1-1-0.dll", "GetCurrentProcess")
+
+
+def win32_bindings(lookup, *, files=False, thread=False, xmem=False, vmem=False):
     """Convert the native export IDs into named IAT targets."""
     bindings = {}
-    groups = [(1, WIN32_SYMBOLS), (19, TIME_SYMBOLS)]
+    groups = [(1, WIN32_SYMBOLS), (19, TIME_SYMBOLS), (29, (CURRENT_PROCESS_SYMBOL,))]
     if files:
         groups.append((7, FILE_SYMBOLS))
     if thread:
         groups.append((12, THREAD_SYMBOLS))
     if xmem:
-        groups.append((22, XMEM_SYMBOLS))
+        groups.extend(((22, XMEM_SYMBOLS), (26, PHYSICAL_SYMBOLS)))
+    if vmem:
+        groups.extend(((24, VMEM_SYMBOLS), (28, (VMEM_QUERY_SYMBOL,))))
     for start, symbols in groups:
         for index, key in enumerate(symbols, start):
             address = lookup(index)

@@ -1,5 +1,6 @@
 """Compile and test the synthetic x64 gateway and DirectStorage round trip."""
 import ctypes
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import replace
 import os
@@ -14,13 +15,18 @@ import time
 import unittest
 import zlib
 
-from runtime.scarlett_storage import E_INVALIDARG, E_INVALIDDATA, E_PENDING, S_OK, StorageQueue
+from runtime.scarlett_storage import E_INVALIDARG, E_INVALIDDATA, E_PENDING, PAGE_DESTINATION, S_OK, StorageQueue
+from runtime.pages import PAGE_SIZE, PageMemory
+from runtime.xmem import PhysicalCalls
 from runtime.asset_files import AssetFiles
 from runtime.file_calls import ERROR_INVALID_HANDLE, ERROR_NOT_SUPPORTED, INVALID_HANDLE, FileCalls
 from runtime.fixture_pe import (STORAGE_FACTORY_IMPORT, make_file_fixture, make_fixture,
-                                make_storage_fixture, make_thread_fixture)
+                                make_static_tls_fixture, make_storage_fixture, make_thread_fixture,
+                                make_virtual_memory_fixture)
 from runtime.guest import install_tls, patch_image, resolve_imports
-from runtime.native_exports import FILE_SYMBOLS, THREAD_SYMBOLS, TIME_SYMBOLS, WIN32_SYMBOLS, XMEM_SYMBOLS, win32_bindings
+from runtime.native_exports import (CURRENT_PROCESS_SYMBOL, FILE_SYMBOLS, PHYSICAL_SYMBOLS,
+                                    THREAD_SYMBOLS, TIME_SYMBOLS, VMEM_QUERY_SYMBOL, VMEM_SYMBOLS,
+                                    WIN32_SYMBOLS, XMEM_SYMBOLS, win32_bindings)
 from runtime.native_image import EXECUTE, READ, WRITE, check_code_targets, load_fixture, page_permissions
 from runtime.pe_image import map_image
 
@@ -63,10 +69,18 @@ class NativeGateway(unittest.TestCase):
         cls.library.riko_start_threaded_fixture.restype = ctypes.c_uint32
         cls.library.riko_probe_guest_thread.argtypes = []
         cls.library.riko_probe_guest_thread.restype = ctypes.c_uint32
+        cls.library.riko_probe_static_tls_layout.argtypes = []
+        cls.library.riko_probe_static_tls_layout.restype = ctypes.c_uint32
+        if sys.platform == "linux":
+            cls.library.riko_start_static_tls_fixture.argtypes = [
+                ctypes.c_size_t, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t), ctypes.c_size_t,
+                ctypes.c_void_p, *([ctypes.c_size_t] * 5),
+            ]
+            cls.library.riko_start_static_tls_fixture.restype = ctypes.c_uint32
         cls.library.riko_fixture_factory_export.argtypes = []
         cls.library.riko_fixture_factory_export.restype = ctypes.c_size_t
         cls.library.riko_start_storage_fixture.argtypes = [
-            ctypes.c_size_t, ctypes.c_size_t, HOST, *([ctypes.c_size_t] * 4),
+            ctypes.c_size_t, ctypes.c_size_t, HOST, FILE_HOST, *([ctypes.c_size_t] * 4),
         ]
         cls.library.riko_start_storage_fixture.restype = ctypes.c_uint32
 
@@ -214,21 +228,120 @@ class NativeGateway(unittest.TestCase):
                 self.assertEqual(ctypes.c_uint32.from_address(base + 0x2020).value, 9)
             self.assertEqual(file.read_bytes(), source)
 
+    def test_static_tls_layout_preserves_alignment_and_isolation(self):
+        self.assertEqual(self.library.riko_probe_static_tls_layout(), 1)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "static-tls.exe"
+            source = bytearray(make_static_tls_fixture())
+            path.write_bytes(source)
+            image, mapped = map_image(path)
+            self.assertEqual(image.tls.alignment, 64)
+            self.assertEqual(install_tls(mapped, image.tls, 9), b"seed\0\0")
+            struct.pack_into("<I", source, 0x4e4, 15 << 20)
+            path.write_bytes(source)
+            with self.assertRaisesRegex(ValueError, "Invalid PE TLS alignment"):
+                map_image(path)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux AMD64 GS backend")
+    def test_static_pe_tls_uses_gs_and_restores_it_on_two_workers(self):
+        # A nonzero host GS base checks restoration, not just clearing the register.
+        libc = ctypes.CDLL(None, use_errno=True)
+        syscall = libc.syscall
+        syscall.restype = ctypes.c_long
+
+        def gs_call(operation, address):
+            self.assertEqual(syscall(ctypes.c_long(158), ctypes.c_long(operation), address), 0,
+                             os.strerror(ctypes.get_errno()))
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "static-tls.exe"
+            path.write_bytes(make_static_tls_fixture())
+            image, mapped = map_image(path)
+            check_code_targets(image, image.entry, *image.tls.callbacks)
+            exports = win32_bindings(self.library.riko_win32_export)
+            exports["fixture.dll", "Hash"] = self.library.riko_fixture_import()
+            bindings = resolve_imports(image.imports, exports)
+            callbacks = (ctypes.c_size_t * len(image.tls.callbacks))(*image.tls.callbacks)
+            slot = 9
+            initialized = []
+
+            def prepare(base):
+                patch_image(mapped, image, base, bindings)
+                initialized.append(install_tls(mapped, image.tls, slot))
+
+            with load_fixture(image, mapped, prepare) as base:
+                template = ctypes.create_string_buffer(initialized[0])
+                ready = threading.Barrier(2, timeout=10)
+
+                def run():
+                    old_gs = ctypes.c_size_t()
+                    gs_call(0x1004, ctypes.byref(old_gs))
+                    host = ctypes.create_string_buffer(128)
+                    host_address = ctypes.addressof(host)
+                    gs_call(0x1001, ctypes.c_size_t(host_address))
+                    try:
+                        ready.wait()
+                        result = self.library.riko_start_static_tls_fixture(
+                            base, image.entry, callbacks, len(callbacks), template, len(initialized[0]),
+                            slot, image.tls.alignment, 0x2000, 0x200,
+                        )
+                        restored = ctypes.c_size_t()
+                        gs_call(0x1004, ctypes.byref(restored))
+                        self.assertEqual(restored.value, host_address)
+                        return result
+                    finally:
+                        gs_call(0x1001, old_gs)
+
+                with ThreadPoolExecutor(max_workers=2) as workers:
+                    results = [workers.submit(run) for _ in range(2)]
+                    self.assertEqual([future.result(timeout=15) for future in results],
+                                     [int.from_bytes(b"seed", "little")] * 2)
+                self.assertEqual(template.raw[:len(initialized[0])], b"seed\0\0")
+
     def test_mapped_pe_submits_through_factory_and_file_import(self):
+        self.run_mapped_storage()
+
+    def test_mapped_pe_reserves_and_streams_across_xmem_pages(self):
+        self.run_mapped_storage(physical=True)
+
+    def run_mapped_storage(self, *, physical=False):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             fixture = root / "storage-test.exe"
-            fixture.write_bytes(make_storage_fixture())
+            fixture.write_bytes(make_storage_fixture(PHYSICAL_SYMBOLS if physical else ()))
             asset = root / "fixture.bin"
             asset.write_bytes(b"read only")
             assets = AssetFiles(root)
             image, mapped = map_image(fixture)
             check_code_targets(image, image.entry)
             exports = {STORAGE_FACTORY_IMPORT: self.library.riko_fixture_factory_export()}
+            if physical:
+                exports.update(win32_bindings(self.library.riko_win32_export, xmem=True))
             bindings = resolve_imports(image.imports, exports)
             handles, events, errors = set(), [], []
             sources, buffers, markers = {}, {}, []
-            queue = StorageQueue(sources, buffers, capacity=2)
+            pages = PageMemory(max_reserved=2, max_resident=2) if physical else None
+            queue = StorageQueue(sources, buffers, capacity=2, pages=pages)
+            output_data = []
+            page_calls = []
+
+            @FILE_HOST
+            def dispatch_pages(operation, parameters, count, error_out):
+                try:
+                    args = parameters[:count]
+                    page_calls.append(operation)
+                    export = PHYSICAL_SYMBOLS[operation - 26]
+                    value = physical_calls.exports[export](*args)
+                    if operation == 26 and value:
+                        ids = struct.unpack_from("<QQ", rw, 0x310)
+                        self.assertEqual(pages.usage(), (2, 0))
+                        pages.map_list(args[-1], ids)
+                    return value
+                except Exception as exc:
+                    errors.append(exc)
+                    error_out[0] = 87
+                    return 0
+
 
             @HOST
             def dispatch(event, *args):
@@ -249,10 +362,16 @@ class NativeGateway(unittest.TestCase):
                         queue.enqueue_request(ctypes.string_at(args[0], args[1]))
                     elif event == 0x20:
                         markers.append(queue.enqueue_status())
-                        self.assertEqual(bytes(region), b"!!!!")
+                        if physical:
+                            self.assertEqual(pages.usage(), (2, 0))
+                        else:
+                            self.assertEqual(bytes(region), b"!!!!")
                     elif event == 0x30:
                         self.assertEqual(len(handles), 1)
                         queue.submit()
+                        if physical and markers[0].hresult == S_OK:
+                            first, second = struct.unpack_from("<QQ", rw, 0x310)
+                            output_data.append(pages.read_page(first)[-2:] + pages.read_page(second)[:2])
                         return markers[0].hresult
                     else:
                         self.fail(f"Unexpected event {event}")
@@ -271,12 +390,19 @@ class NativeGateway(unittest.TestCase):
                     region = (ctypes.c_uint8 * 4).from_address(destination)
                     region[:] = b"!!!!"
                     buffers[destination] = region
-                    struct.pack_into("<Q", request, 8, destination)
+                    if physical:
+                        rw = (ctypes.c_uint8 * 0x800).from_address(base + 0x2000)
+                        physical_calls = PhysicalCalls(rw, base + 0x2000, pages)
+                        struct.pack_into("<Q", rw, 0x300, 2)
+                        struct.pack_into("<QQQ", request, 0, PAGE_DESTINATION, base + 0x2310, PAGE_SIZE - 2)
+                    else:
+                        struct.pack_into("<Q", request, 8, destination)
                     struct.pack_into("<I", request, 0x18, 4)
                     struct.pack_into("<QI", request, 0x28, 5, 4)
                     ctypes.memmove(base + 0x23a0, bytes(request), len(request))
                     rc = self.library.riko_start_storage_fixture(
-                        base, image.entry, dispatch, 0x3000, 0x3040, 0x2000, 0x800,
+                        base, image.entry, dispatch, dispatch_pages if physical else FILE_HOST(),
+                        0x3000, 0x3040, 0x2000, 0x800,
                     )
                     if errors:
                         raise errors[0]
@@ -286,7 +412,14 @@ class NativeGateway(unittest.TestCase):
                     self.assertEqual((bad_pointer, no_interface, rejected), (E_INVALIDARG, 0x80004002, 0))
                     self.assertTrue(factory and file)
                     self.assertEqual(ctypes.c_uint32.from_address(base + 0x2370).value, 1)
-                    self.assertEqual(bytes(region), b"only")
+                    if physical:
+                        self.assertEqual(struct.unpack_from("<II", rw, 0x308), (0, 1))
+                        self.assertEqual(struct.unpack_from("<II", rw, 0x320), (1, 0))
+                        self.assertEqual(page_calls, [26, 27, 27])
+                        self.assertEqual(output_data, [b"only"])
+                        self.assertEqual(pages.usage(), (0, 0))
+                    else:
+                        self.assertEqual(bytes(region), b"only")
                     self.assertEqual(events, [0x100, 0x18, 0x20, 0x30, 0x101])
 
                     empty = (ctypes.c_size_t * 0)()
@@ -331,6 +464,36 @@ class NativeGateway(unittest.TestCase):
                 self.assertEqual((magic, unsupported, error), (b"RIKO", 0, 50))
                 self.assertEqual(ctypes.c_uint32.from_address(base + 0x2000).value, 45)
         self.assertEqual(self.library.riko_probe_guest_thread(), 1)
+
+    def test_mapped_pe_reserves_commits_and_releases_virtual_memory(self):
+        imports = VMEM_SYMBOLS + (CURRENT_PROCESS_SYMBOL, VMEM_QUERY_SYMBOL) + tuple(key for key in WIN32_SYMBOLS
+                                      if key[1] == "QueryPerformanceFrequency")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "memory-test.exe"
+            path.write_bytes(make_virtual_memory_fixture(imports))
+            image, mapped = map_image(path)
+            check_code_targets(image, image.entry)
+            exports = win32_bindings(self.library.riko_win32_export, vmem=True)
+            bindings = resolve_imports(image.imports, exports)
+            callbacks = (ctypes.c_size_t * 0)()
+            with load_fixture(image, mapped, lambda base: patch_image(mapped, image, base, bindings)) as base:
+                result = self.library.riko_start_mapped_fixture(
+                    base, image.entry, callbacks, 0, FILE_HOST(), 0x2000, 0x400,
+                )
+                self.assertEqual(result, S_OK)
+                values = struct.unpack("<QQIIQIIQIII", ctypes.string_at(base + 0x2340, 60))
+                reserved, committed, *observed = values
+                self.assertNotEqual(reserved, 0)
+                self.assertEqual(reserved % 65536, 0)
+                self.assertEqual(committed, reserved + 4096)
+                self.assertEqual(observed, [0, 1, 1_000_000_000, 1, 0, 0, 0, 1, 0])
+                fmt = "<QQIIQIIII"
+                reserve_info = struct.unpack(fmt, ctypes.string_at(base + 0x2380, 48))
+                commit_info = struct.unpack(fmt, ctypes.string_at(base + 0x23b0, 48))
+                self.assertEqual(reserve_info, (reserved, reserved, 4, 0, 8192, 0x2000, 0, 0x20000, 0))
+                self.assertEqual(commit_info, (committed, reserved, 4, 0, 4096, 0x1000, 4, 0x20000, 0))
+                self.assertEqual(ctypes.c_uint32.from_address(base + 0x237c).value, 48)
+                self.assertEqual(struct.unpack("<II", ctypes.string_at(base + 0x23e0, 8)), (48, 0))
 
     def test_native_pe_file_calls_use_mapped_guest_buffers(self):
         with tempfile.TemporaryDirectory() as directory:

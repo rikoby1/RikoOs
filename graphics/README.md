@@ -23,6 +23,10 @@ Derleme `spirv-val` ile Vulkan 1.1 shader doğrulaması çalıştırır. Yüklem
 
 DXContainer alanları LLVM belgesinden, RDNA2 talimat alanları AMD ISA belgesinden ve Xbox katmanlarının alan konumları yerel XCL teknik notlarından araştırıldı. XCL kodu veya veri dosyası dağıtılmıyor. [LLVM DXContainer](https://llvm.org/docs/DirectX/DXContainer.html) · [AMD RDNA 2 ISA](https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/instruction-set-architectures/rdna2-shader-instruction-set-architecture.pdf)
 
+### Descriptor tabloları
+
+`python -m graphics.check_descriptors` yerel `dxc` ile özgün D3D12 1.0 ve 1.1 root signature nesneleri üretir. SRV, CBV ve sampler kayıtlarının register space, açık heap offset ve APPEND konumları doğrulanır. Ayrıştırıcı taşan aralıkları, çakışmaları, statik sampler'ları ve desteklenmeyen root parametrelerini reddeder. Vulkan descriptor nesnesine otomatik eşleme sonraki aşamadır.
+
 [windows-descriptor-reference.json](windows-descriptor-reference.json), sentetik sahnenin ikinci sürümünü kaydeder. GLSL örnekleme, ayrı sampled-image ve sampler descriptor'larını sırasıyla binding 3 ve 7 üzerinden kullanır. Windows'ta her GPU 12.288 pikselin tamamını doğru çizdi. Synchronization validation sıfır hata verdi. Hatalı shader kontrolü 3.456 farkı yakaladı. Dosya Xbox shader dönüşümü veya oyun sahnesi için sonuç içermez.
 
 [windows-reference.json](windows-reference.json) senkronizasyon doğrulaması açıkken AMD 1002:1636 ve NVIDIA 10de:25a2 üzerinde ayrı ayrı 12.288 doğru piksel ve sıfır Vulkan hatası kaydetti. Negatif kontrol öngörülen 3.456 pikseli yakaladı. Her aygıt çiftinde 5 ölçümlü aktarım doğrulandı.

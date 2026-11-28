@@ -6,7 +6,7 @@
 | `runtime/pe_image.py`, `guest.py`, `import_inventory.py` | PE32+ section mapping into bounded, non-executable bytearrays. Named and ordinal imports, RVA delay descriptors, DIR64 relocations, TLS metadata, explicit IAT binding and import grouping | Running an entry point from a mapped PE, lazy delay-load dispatch and thread TLS |
 | `runtime/native_gateway.rs`, `native_image.py`, `native_storage.rs` | Compiled x64 ABI probe, sealed synthetic PE pages, TLS callbacks and typed Win64 factory, queue and status tables | Running the fixture on Linux and binding title-facing COM objects |
 | `runtime/scarlett_storage.py`, `stream.py`, `pages.py`, `xmem.py` | Bounded raw/zlib reads into flat buffers or checked 64 KiB pages, lazy physical reservations and a resident memory cap | Title xmem mapping, asynchronous requests and further codecs |
-| `graphics/` | Vulkan texture and sampler descriptors, per-heap allocation checks, known Xbox shader containers and a synthetic RDNA2 scalar probe | Wave behavior, shader input and output mapping, console resource descriptors and representative scenes |
+| `graphics/` | Vulkan texture and sampler descriptors, per-heap allocation checks, known Xbox shader containers, a synthetic RDNA2 scalar probe, and bounded RTS0 descriptor-table resolution | Wave behavior, shader input and output mapping, Scarlett descriptor translation and representative scenes |
 | `runtime/saves.py` | Transactional SQLite slots, revisions, integrity checks and backup | Binding to the title save API and physical detach testing |
 | `probe/` | Host, Vulkan, storage and local package metadata collection | Linux hardware and USB validation |
 

@@ -30,8 +30,8 @@ def checked_ranges(ranges, floor, ceiling):
         previous = end
 
 
-def extract_native_stages(data):
-    """Return statically bounded RDNA2 variants from a DXBC/XDAT v3 fixture."""
+def container_parts(data):
+    """Validate a DXContainer and return its part payloads as bounded views."""
     view = memoryview(data)
     if not 32 <= len(view) <= MAX_CONTAINER or view[:4] != b"DXBC":
         raise ShaderFormatError("Expected a bounded DXContainer")
@@ -39,16 +39,21 @@ def extract_native_stages(data):
     table_end = 32 + count * 4
     if (major, minor) != (1, 0) or size != len(view) or not 1 <= count <= 128 or table_end > size:
         raise ShaderFormatError("Invalid DXContainer header")
-    spans, programs = [], []
+    spans, parts = [], []
     for (offset,) in struct.iter_unpack("<I", view[32:table_end]):
         if offset < table_end or offset > size - 8:
             raise ShaderFormatError("Invalid DXContainer part offset")
         kind, length = struct.unpack_from("<4sI", view, offset)
         end = offset + 8 + length
         spans.append((offset, end))
-        if kind == b"DXIL":
-            programs.append(view[offset + 8:end])
+        parts.append((kind, view[offset + 8:end]))
     checked_ranges(spans, table_end, size)
+    return tuple(parts)
+
+
+def extract_native_stages(data):
+    """Return statically bounded RDNA2 variants from a DXBC/XDAT container."""
+    programs = [part for name, part in container_parts(data) if name == b"DXIL"]
     if len(programs) != 1:
         raise ShaderFormatError("Expected one DXIL program record")
     return _native_program(programs[0])

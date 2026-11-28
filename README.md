@@ -27,6 +27,8 @@ Run the GPU command before the OS suite to exercise the console's real GPU actio
 
 The native gateway test requires x86-64 and `rustc` with a working host linker. It runs an original mapped PE, a Win64/SysV argument probe, and Scarlett-style storage vtables. Its recorded host run is Windows. The Debian build recipe runs the same suite before image creation.
 
+With `dxc` on PATH, run `python -m graphics.check_descriptors` to compile and inspect synthetic D3D12 1.0 and 1.1 root signatures.
+
 ## Build the Debian Live ISO
 
 Use a disposable Debian 13 amd64 VM or a dedicated Linux builder with package mirror access, root and a Linux filesystem. In that environment, run as root:
@@ -42,7 +44,7 @@ The build recipe writes an ISO and SHA-256 checksum under `os/build-*/`. Test th
 
 | Area | Result | Scope |
 | --- | --- | --- |
-| Runtime and shader formats | 51 Python tests and 4 compiled gateway tests passed on Windows | Synthetic mapped PE execution, TLS and IAT, storage vtables, physical page budgets, shader containers and saves |
+| Runtime and shader formats | 53 Python tests and 4 compiled gateway tests passed on Windows | Synthetic mapped PE execution, TLS and IAT, storage vtables, physical page budgets, shader containers, descriptor tables and saves |
 | Host probe | 3 tests passed | Synthetic package inventory and probe behavior. A local Windows probe also confirmed both GPUs and sampled USB I/O |
 | Live-system components | 10 tests passed | Windows-hosted storage policy fixtures, Tk, PCM and controller events. Linux boot and physical devices remain open |
 | Vulkan | 12,288 matching pixels per GPU, zero validation errors, 3,456 differences detected in the wrong-shader control | Synthetic textured triangle with separate texture and sampler descriptors on Radeon and RTX 3050 under Windows |

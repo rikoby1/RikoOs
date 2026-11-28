@@ -1,5 +1,6 @@
 """Compile and test the synthetic x64 gateway and DirectStorage round trip."""
 import ctypes
+from contextlib import ExitStack
 from dataclasses import replace
 import os
 from pathlib import Path
@@ -12,15 +13,19 @@ import unittest
 import zlib
 
 from runtime.scarlett_storage import E_INVALIDDATA, E_PENDING, S_OK, StorageQueue
-from runtime.fixture_pe import make_fixture
+from runtime.asset_files import AssetFiles
+from runtime.file_calls import ERROR_INVALID_HANDLE, ERROR_NOT_SUPPORTED, INVALID_HANDLE, FileCalls
+from runtime.fixture_pe import make_file_fixture, make_fixture
 from runtime.guest import install_tls, patch_image, resolve_imports
-from runtime.native_exports import win32_bindings
+from runtime.native_exports import FILE_SYMBOLS, win32_bindings
 from runtime.native_image import EXECUTE, READ, WRITE, check_code_targets, load_fixture, page_permissions
 from runtime.pe_image import map_image
 
 SOURCE = Path(__file__).with_name("native_gateway.rs")
 BUILD = Path(os.environ.get("RIKO_NATIVE_BUILD_DIR", SOURCE.parent.parent / "build")).resolve()
 HOST = ctypes.CFUNCTYPE(ctypes.c_uint32, ctypes.c_uint32, *([ctypes.c_uint64] * 6))
+FILE_HOST = ctypes.CFUNCTYPE(ctypes.c_uint64, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint64),
+                            ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint32))
 ABI_ARGS = (0x123456789abcdef0, 2, 3, 4, 5, 0xfedcba9876543210)
 
 
@@ -46,6 +51,7 @@ class NativeGateway(unittest.TestCase):
         cls.library.riko_probe_win32.restype = ctypes.c_uint32
         cls.library.riko_start_mapped_fixture.argtypes = [
             ctypes.c_size_t, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t), ctypes.c_size_t,
+            FILE_HOST, ctypes.c_size_t, ctypes.c_size_t,
         ]
         cls.library.riko_start_mapped_fixture.restype = ctypes.c_uint32
 
@@ -54,11 +60,14 @@ class NativeGateway(unittest.TestCase):
         compressed = zlib.compress(expected)
         if corrupt:
             compressed = compressed[:-1]
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as cleanup:
             path = Path(directory) / "fixture.bin"
             path.write_bytes(b"skip" + compressed)
             region = bytearray(b"!" * len(expected))
-            queue = StorageQueue({16: path}, {32: region})
+            assets = AssetFiles(path.parent)
+            handle = assets.open("D:\\fixture.bin")
+            cleanup.callback(assets.close, handle)
+            queue = StorageQueue({16: assets.storage_source(handle)}, {32: region})
             # Construct the guest request independently of the decoder format string.
             request = bytearray(0x48)
             struct.pack_into("<QQ", request, 0, 1, 32)
@@ -141,11 +150,66 @@ class NativeGateway(unittest.TestCase):
 
             array = (ctypes.c_size_t * len(image.tls.callbacks))(*image.tls.callbacks)
             with load_fixture(image, mapped, prepare) as base:
-                result = self.library.riko_start_mapped_fixture(base, image.entry, array, len(array))
+                result = self.library.riko_start_mapped_fixture(
+                    base, image.entry, array, len(array), FILE_HOST(), 0x2000, 0x200,
+                )
                 self.assertEqual(result, 45 ^ 0x13572468)
                 self.assertEqual(ctypes.c_uint32.from_address(base + 0x2008).value, os.getpid())
                 self.assertEqual(ctypes.c_uint32.from_address(base + 0x2020).value, 9)
             self.assertEqual(file.read_bytes(), source)
+
+    def test_native_pe_file_calls_use_mapped_guest_buffers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            asset = root / "sample.bin"
+            contents = b"synthetic-XBOX"
+            asset.write_bytes(contents)
+            fixture = root / "file-test.exe"
+            fixture.write_bytes(make_file_fixture(FILE_SYMBOLS))
+            image, mapped = map_image(fixture)
+            check_code_targets(image, image.entry, *image.tls.callbacks)
+            bindings = resolve_imports(image.imports, win32_bindings(self.library.riko_win32_export, files=True))
+            callbacks = (ctypes.c_size_t * len(image.tls.callbacks))(*image.tls.callbacks)
+            with load_fixture(image, mapped, lambda base: patch_image(mapped, image, base, bindings)) as base:
+                rw_memory = (ctypes.c_uint8 * 0x800).from_address(base + 0x2000)
+                read_only = (ctypes.c_uint8 * 0x200).from_address(base + 0x3000)
+                errors, guest_error, events = [], [], []
+                file_calls = FileCalls(AssetFiles(root), rw_memory, base + 0x2000, guest_error.append,
+                                       read_only=[(base + 0x3000, read_only)])
+
+                @FILE_HOST
+                def dispatch(operation, parameters, count, error_out):
+                    try:
+                        events.append(operation)
+                        args = parameters[:count]
+                        if operation == 10:
+                            args[1] = ctypes.c_int64(args[1]).value
+                        guest_error.clear()
+                        value = file_calls.exports[FILE_SYMBOLS[operation - 7]](*args)
+                        if guest_error:
+                            error_out[0] = guest_error[-1]
+                        return value
+                    except Exception as exc:
+                        errors.append(exc)
+                        error_out[0] = 1
+                        return INVALID_HANDLE if operation == 7 else 0
+
+                result = self.library.riko_start_mapped_fixture(
+                    base, image.entry, callbacks, len(callbacks), dispatch, 0x2000, 0x800,
+                )
+                if errors:
+                    raise errors[0]
+                self.assertEqual(result, ERROR_INVALID_HANDLE)
+                self.assertEqual(events, [7, 9, 10, 8, 11, 8])
+                self.assertEqual(struct.unpack_from("<QQIIII", rw_memory, 0x348),
+                                 (len(contents), len(contents) - 4, 4, 1, 0, 0))
+                self.assertEqual(bytes(rw_memory[0x370:0x378]), b"XBOX\0\0\0\0")
+                unbound = self.library.riko_start_mapped_fixture(
+                    base, image.entry, callbacks, len(callbacks), FILE_HOST(), 0x2000, 0x800,
+                )
+                self.assertEqual(unbound, ERROR_NOT_SUPPORTED)
+                self.assertEqual(len(events), 6)
+            self.assertEqual(asset.read_bytes(), contents)
 
 
 if __name__ == "__main__":

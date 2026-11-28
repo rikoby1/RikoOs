@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 from .guest import SystemCalls
-from .native_exports import WIN32_SYMBOLS
+from .native_exports import FILE_SYMBOLS, WIN32_SYMBOLS
 from .pe_image import read_image
 
 LIBRARIES = {
@@ -37,12 +37,14 @@ def summarize(imports):
     dll_counts = Counter(category(dll) for dll in {i.dll.lower() for i in imports})
     covered = SystemCalls(None).exports
     native_exports = set(WIN32_SYMBOLS)
+    file_exports = set(FILE_SYMBOLS)
     native_counts = Counter(category(i.dll) for i in imports if (i.dll.lower(), i.symbol) in native_exports)
     return {
         "categories": {key: {"imports": count, "dlls": dll_counts[key],
                              "native_win32_candidates": native_counts[key]}
                        for key, count in sorted(counts.items())},
         "synthetic_system_calls": sum((i.dll.lower(), i.symbol) in covered for i in imports),
+        "native_file_candidates": sum((i.dll.lower(), i.symbol) in file_exports for i in imports),
     }
 
 

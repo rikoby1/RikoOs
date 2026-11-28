@@ -58,3 +58,16 @@ class FileCallTests(unittest.TestCase):
         self.assertEqual(self.fs.close(handle), 1)
         self.assertEqual(self.fs.close(handle), 0)
         self.assertEqual(self.errors[-1], ERROR_INVALID_HANDLE)
+
+    def test_readonly_guest_name_region_cannot_receive_output(self):
+        read_only = self.base + 0x1000
+        names = "D:\\Data.bin\0".encode("utf-16-le")
+        fs = FileCalls(self.fs.assets, self.memory, self.base, self.errors.append,
+                       read_only=[(read_only, names)])
+        handle = fs.create_file(read_only, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, 0, 0)
+        self.assertNotEqual(handle, INVALID_HANDLE)
+        self.addCleanup(fs.close, handle)
+        self.assertEqual(fs.read_file(handle, read_only, 1, self.base + 64, 0), 0)
+        self.assertEqual(self.errors[-1], ERROR_INVALID_PARAMETER)
+        self.assertEqual(fs.read_file(handle, self.base + 128, 1, self.base + 64, 0), 1)
+        self.assertEqual(self.memory[128], ord("s"))

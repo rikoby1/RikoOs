@@ -5,11 +5,28 @@ from pathlib import Path
 import stat
 from threading import Lock
 
-from .stream import MAX_REQUEST
+from .stream import MAX_REQUEST, read_file_at
 
 
 class InvalidAssetHandle(ValueError):
     pass
+
+
+class OpenAssetSource:
+    """Positioned reads through a live read-only handle."""
+
+    def __init__(self, assets, handle):
+        self._assets = assets
+        self._handle = handle
+
+    def read_at(self, offset, size):
+        if not 0 <= size <= MAX_REQUEST:
+            raise ValueError("Asset read exceeds the host limit")
+        try:
+            with self._assets._stream(self._handle) as stream:
+                return read_file_at(stream, offset, size)
+        except InvalidAssetHandle as exc:
+            raise OSError("Storage source handle was closed") from exc
 
 
 class AssetFiles:
@@ -97,6 +114,10 @@ class AssetFiles:
     def size(self, handle):
         with self._stream(handle) as stream:
             return os.fstat(stream.fileno()).st_size
+
+    def storage_source(self, handle):
+        with self._stream(handle):
+            return OpenAssetSource(self, handle)
 
     def read(self, handle, size):
         if not 0 <= size <= MAX_REQUEST:

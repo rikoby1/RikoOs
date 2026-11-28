@@ -1,6 +1,7 @@
 //! Compiled x64 fixture. All guest entry points belong to this module.
 #![cfg(target_arch = "x86_64")]
 
+mod native_files;
 mod native_storage;
 mod native_win32;
 
@@ -144,7 +145,11 @@ pub extern "C" fn riko_fixture_import() -> usize {
 
 #[no_mangle]
 pub extern "C" fn riko_win32_export(id: u32) -> usize {
-    native_win32::address(id)
+    if id <= 6 {
+        native_win32::address(id)
+    } else {
+        native_files::address(id)
+    }
 }
 
 #[no_mangle]
@@ -155,22 +160,37 @@ pub extern "C" fn riko_probe_win32() -> u32 {
 /// # Safety
 /// Valid only for the test's sealed synthetic mapping. Each offset must point
 /// to an executable function with the stated Win64 signature in that mapping.
+/// The writable range must belong to the same live mapping and stay writable
+/// until this invocation returns.
 #[no_mangle]
 pub unsafe extern "C" fn riko_start_mapped_fixture(
     base: usize,
     entry: usize,
     callbacks: *const usize,
     count: usize,
+    files: Option<native_files::FileDispatch>,
+    writable_rva: usize,
+    writable_size: usize,
 ) -> u32 {
     if base == 0 || callbacks.is_null() || count > 64 {
         return 0x8007_0057;
     }
-    // The caller checks all RVAs against the sealed mapping before entry.
-    for &rva in unsafe { std::slice::from_raw_parts(callbacks, count) } {
-        let attach: extern "win64" fn(usize, u32, usize) =
-            unsafe { std::mem::transmute(base + rva) };
-        attach(base, PROCESS_ATTACH, 0);
-    }
-    let start: extern "win64" fn() -> u32 = unsafe { std::mem::transmute(base + entry) };
-    start()
+    let Some(begin) = base.checked_add(writable_rva) else {
+        return 0x8007_0057;
+    };
+    let Some(end) = begin.checked_add(writable_size) else {
+        return 0x8007_0057;
+    };
+    native_win32::with_writable(begin, end, || {
+        native_files::with_dispatch(files, || {
+            // The caller checks all RVAs against the sealed mapping before entry.
+            for &rva in unsafe { std::slice::from_raw_parts(callbacks, count) } {
+                let attach: extern "win64" fn(usize, u32, usize) =
+                    unsafe { std::mem::transmute(base + rva) };
+                attach(base, PROCESS_ATTACH, 0);
+            }
+            let start: extern "win64" fn() -> u32 = unsafe { std::mem::transmute(base + entry) };
+            start()
+        })
+    })
 }

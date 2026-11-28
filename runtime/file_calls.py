@@ -21,13 +21,19 @@ ERROR_INVALID_PARAMETER = 87
 
 
 class FileCalls:
-    def __init__(self, assets, memory, base, set_error):
+    def __init__(self, assets, memory, base, set_error, *, read_only=()):
         self.assets = assets
         self.memory = memoryview(memory)
         if self.memory.readonly or not self.memory.c_contiguous or self.memory.itemsize != 1:
             raise TypeError("Expected writable guest bytes")
         self.memory = self.memory.cast("B")
         self.base = base
+        self.readable = [(base, self.memory.toreadonly())]
+        for address, region in read_only:
+            view = memoryview(region)
+            if not address or not view.c_contiguous or view.itemsize != 1:
+                raise TypeError("Expected a readable guest byte region")
+            self.readable.append((address, view.cast("B").toreadonly()))
         self.set_error = set_error
         self.exports = {
             (FILE_API, "CreateFileW"): self.create_file,
@@ -44,13 +50,17 @@ class FileCalls:
         return self.memory[offset:offset + size]
 
     def _path(self, address):
-        self._span(address, 2)
-        remaining = len(self.memory) - (address - self.base)
-        data = self._span(address, min(remaining, 65536) & ~1)
-        for at in range(0, len(data), 2):
-            if data[at] == data[at + 1] == 0:
-                return bytes(data[:at]).decode("utf-16-le")
-        raise ValueError("Guest path has no terminator")
+        for base, region in self.readable:
+            offset = address - base
+            if not address or not 0 <= offset <= len(region) - 2:
+                continue
+            length = min(len(region) - offset, 65536) & ~1
+            data = region[offset:offset + length]
+            for at in range(0, len(data), 2):
+                if data[at] == data[at + 1] == 0:
+                    return bytes(data[:at]).decode("utf-16-le")
+            raise ValueError("Guest path has no terminator")
+        raise ValueError("Guest path is outside readable memory")
 
     def _failure(self, exc):
         if isinstance(exc, InvalidAssetHandle):

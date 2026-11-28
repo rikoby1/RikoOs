@@ -54,3 +54,102 @@ def make_fixture():
     struct.pack_into("<QQQ", data, 0x4f0, BASE + 0x1000, BASE + 0x1020, 0)
     struct.pack_into("<II6H", data, 0x510, 0x2000, 20, 0xa0c0, 0xa0c8, 0xa0d0, 0xa0d8, 0xa0f0, 0xa0f8)
     return bytes(data)
+
+
+def make_file_fixture(file_symbols):
+    """Generate a PE that opens, seeks, reads and closes a synthetic file."""
+    data = bytearray(make_fixture()) + bytearray(0x600)
+    struct.pack_into("<H", data, 0x86, 3)  # section count
+    struct.pack_into("<I", data, 0x98 + 56, 0x4000)
+    struct.pack_into("<I", data, 0x1b8, 0x800)  # .data virtual size
+    struct.pack_into("<I", data, 0x1c0, 0x800)  # .data raw size
+
+    def position(rva):
+        return rva - 0x2000 + 0x400
+
+    path = "D:\\sample.bin\0".encode("utf-16-le")
+    readonly_offset = len(data)
+    data.extend(path.ljust(0x200, b"\0"))
+    struct.pack_into("<8sIIIIIIHHI", data, 0x1d8, b".rdata", 0x200, 0x3000, 0x200,
+                     readonly_offset, 0, 0, 0, 0, 0x40000040)
+    groups = {}
+    for dll, symbol in file_symbols:
+        groups.setdefault(dll, []).append(symbol)
+    groups["api-ms-win-core-errorhandling-l1-1-0.dll"] = ["GetLastError"]
+    struct.pack_into("<II", data, 0x98 + 120, 0x2400, (len(groups) + 1) * 20)
+    cursor = 0x2480
+    slots = {}
+
+    def allocate(content, alignment=1):
+        nonlocal cursor
+        cursor = (cursor + alignment - 1) & ~(alignment - 1)
+        rva = cursor
+        cursor += len(content)
+        if cursor > 0x2800:
+            raise ValueError("Synthetic PE import area overflow")
+        data[position(rva):position(cursor)] = content
+        return rva
+
+    for number, (dll, symbols) in enumerate(groups.items()):
+        name = allocate(dll.encode("ascii") + b"\0")
+        values = [allocate(b"\0\0" + symbol.encode("ascii") + b"\0", 2) for symbol in symbols]
+        lookup = allocate(struct.pack(f"<{len(values) + 1}Q", *values, 0), 8)
+        iat = allocate(bytes(8 * (len(values) + 1)), 8)
+        struct.pack_into("<IIIII", data, position(0x2400) + number * 20, lookup, 0, 0, name, iat)
+        slots.update({symbol: iat + index * 8 for index, symbol in enumerate(symbols)})
+
+    entry = 0x1040
+    code = bytearray()
+
+    def emit(hex_bytes):
+        code.extend(bytes.fromhex(hex_bytes))
+
+    def relative(opcode, target):
+        emit(opcode)
+        code.extend(struct.pack("<i", target - (entry + len(code) + 4)))
+
+    def call(name):
+        relative("ff 15", slots[name])
+
+    def handle():
+        relative("48 8b 0d", 0x2340)
+
+    emit("48 83 ec 38")  # aligned shadow space and three stack arguments
+    relative("48 8d 0d", 0x3000)
+    emit("ba 00 00 00 80 41 b8 01 00 00 00 45 31 c9")  # GENERIC_READ, FILE_SHARE_READ, no security
+    emit("48 c7 44 24 20 03 00 00 00")  # OPEN_EXISTING
+    emit("48 c7 44 24 28 00 00 00 00 48 c7 44 24 30 00 00 00 00")
+    call("CreateFileW")
+    relative("48 89 05", 0x2340)
+
+    handle()
+    relative("48 8d 15", 0x2348)
+    call("GetFileSizeEx")
+
+    handle()
+    emit("48 c7 c2 fc ff ff ff")  # signed distance -4
+    relative("4c 8d 05", 0x2350)
+    emit("41 b9 02 00 00 00")  # FILE_END
+    call("SetFilePointerEx")
+
+    def read(buffer, completed):
+        handle()
+        relative("48 8d 15", buffer)
+        emit("41 b8 06 00 00 00")
+        relative("4c 8d 0d", completed)
+        emit("48 c7 44 24 20 00 00 00 00")  # synchronous read
+        call("ReadFile")
+
+    read(0x2370, 0x2358)
+    handle()
+    call("CloseHandle")
+    relative("89 05", 0x235c)
+    read(0x2378, 0x2360)  # same handle must now fail
+    relative("89 05", 0x2364)
+    call("GetLastError")
+    emit("48 83 c4 38 c3")
+    start = 0x240
+    if start + len(code) > 0x400:
+        raise ValueError("Synthetic PE entry overflow")
+    data[start:start + len(code)] = code
+    return bytes(data)

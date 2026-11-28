@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import patch
 import zlib
 
+from runtime.asset_files import AssetFiles, InvalidAssetHandle
 from runtime.pages import PAGE_SIZE, PageMemory
 from runtime.scarlett_storage import (
     E_INVALIDARG, E_INVALIDDATA, E_NOTIMPL, E_PENDING, PAGE_DESTINATION, S_OK, StorageQueue,
@@ -55,6 +56,33 @@ class ScarlettStorageTests(unittest.TestCase):
         self.queue.submit()
         self.assertEqual(status.hresult, S_OK)
         self.assertEqual(self.buf, b"1234567890123456")
+
+    def test_positioned_reads_use_live_asset_handle(self):
+        mount = AssetFiles(self.file.parent)
+        handle = mount.open("D:\\fixture")
+        def close_if_open():
+            try:
+                mount.close(handle)
+            except InvalidAssetHandle:
+                pass
+
+        self.addCleanup(close_if_open)
+        queue = StorageQueue({0x2000: mount.storage_source(handle)}, {0x1000: self.buf})
+        self.assertEqual(mount.read(handle, 1), b"a")
+        queue.enqueue_request(record(1, 2))
+        complete = queue.enqueue_status()
+        queue.submit()
+        self.assertEqual(complete.hresult, S_OK)
+        self.assertEqual(self.buf, b"bc" + b"!" * 14)
+        self.assertEqual(mount.read(handle, 1), b"b")
+
+        queue.enqueue_request(record(0, 4))
+        closed = queue.enqueue_status()
+        mount.close(handle)
+        queue.submit()
+        self.assertEqual(closed.hresult, E_INVALIDDATA)
+        self.assertIn("handle was closed", closed.detail)
+        self.assertEqual(self.buf, b"bc" + b"!" * 14)
 
     def test_first_failure_and_marker_reset(self):
         self.queue.enqueue_request(record(4, len(self.compressed) - 1, flags=1))

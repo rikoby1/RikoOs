@@ -5,7 +5,7 @@ from pathlib import Path
 from struct import Struct
 
 from .pages import PAGE_SIZE, PageMemory
-from .stream import MAX_REQUEST, StreamError, read_request
+from .stream import MAX_REQUEST, ReadAtSource, StreamError, read_request
 
 # Layout observed in the local VIctory DirectStorage implementation.
 REQUEST = Struct("<QQQI4xQQIIQQ")
@@ -28,7 +28,7 @@ class Completion:
 class StorageQueue:
     """Serialized submit backend. The loader supplies opaque source and buffer bindings."""
 
-    def __init__(self, sources: dict[int, Path], buffers: dict[int, bytearray], capacity=4159,
+    def __init__(self, sources: dict[int, Path | ReadAtSource], buffers: dict[int, bytearray], capacity=4159,
                  pages: PageMemory | None = None):
         if capacity < 1:
             raise ValueError("Storage queue capacity must be positive")

@@ -46,7 +46,7 @@ The build recipe writes an ISO and SHA-256 checksum under `os/build-*/`. Test th
 
 | Area | Result | Scope |
 | --- | --- | --- |
-| Runtime and shader formats | 63 Python tests passed, 1 Linux-specific test skipped, and 5 compiled gateway tests passed on Windows | Synthetic mapped PE with ordered TLS and Win32 IAT binding, storage, read-only file calls, shader containers and descriptor tables |
+| Runtime and shader formats | 66 Python tests passed, 1 Linux-specific test skipped, and 6 compiled gateway tests passed on Windows | Synthetic mapped PE with ordered TLS and Win32 IAT binding, five read-only file calls through the native gateway, confined storage, shader containers and descriptor tables |
 | Host probe | 3 tests passed | Synthetic package inventory and probe behavior. A local Windows probe also confirmed both GPUs and sampled USB I/O |
 | Live-system components | 10 tests passed | Windows-hosted storage policy fixtures, Tk, PCM and controller events. Linux boot and physical devices remain open |
 | Vulkan | 12,288 matching pixels per GPU, zero validation errors, 3,456 differences detected in the wrong-shader control | Synthetic textured triangle with separate texture and sampler descriptors on Radeon and RTX 3050 under Windows |

@@ -44,3 +44,16 @@ class ScalarTests(unittest.TestCase):
             lower(encode(0xb900f814, 0xbf810000))
         with self.assertRaisesRegex(UnsupportedInstruction, "Uninitialized vector"):
             lower(encode(0x34000281, 0xbf810000), output="v0")
+
+    def test_scalar_bitfield_clamps_to_register_width_and_updates_scc(self):
+        program = encode(0x9400ff02, 0x007f001f, 0xbf810000)
+        self.assertEqual(lower(program, input_sgprs=(2,)), [
+            "uint s2 = rdna_input.sgpr[0];", "int lo0 = int(0x007f001fu & 31u);",
+            "int width0 = min(int((0x007f001fu >> 16u) & 127u), 32 - lo0);",
+            "uint field0 = uint(bitfieldExtract(int(s2), lo0, width0));",
+            "uint scc = uint(field0 != 0u);", "uint s0 = field0;",
+        ])
+        with self.assertRaises(UnsupportedInstruction):
+            lower(program)
+        with self.assertRaisesRegex(ValueError, "Invalid guest SGPR"):
+            lower(program, input_sgprs=(2, 2))

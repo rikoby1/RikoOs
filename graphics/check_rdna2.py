@@ -13,15 +13,20 @@ from .shader_container import extract_native_stages
 
 
 def compile_probe(folder, addend, texture_element=1):
-    # Record literal NOP, prefetch hint, write/read flat scratch, add, move,
-    # shift and mask a VGPR to expose the translated result.
-    isa = struct.pack("<12I", 0xd5800000, 255 << 18, 0xbf810000, 0xbfa00002,
-                      0xba80f814, 0, 0xb901f814,
-                      0x80000001 | ((128 + addend) << 8), 0x7e020200,
-                      0x34000281, 0x36000083, 0xbf810000)
+    # The host supplies s2=2. Signed extraction of bit 31 produces -1.
+    # Both extractions contribute to the value sampled by the fragment shader.
+    words = (
+        0xd5800000, 255 << 18, 0xbf810000, 0xbfa00002,
+        0xba80f814, addend - 1, 0xb901f814, 0x80000201,
+        0x9380ff00, 0x00040000,
+        0xbe8503ff, 0x80000000, 0x9405ff05, 0x007f001f, 0x80000500,
+        0x7e020200, 0x34000281, 0x36000083, 0xbf810000,
+    )
+    isa = struct.pack(f"<{len(words)}I", *words)
     source = folder / "probe.frag"
     stage, = extract_native_stages(make_container(isa))
-    source.write_text(probe_fragment(stage.code, output="v0", texture_element=texture_element), encoding="utf-8")
+    source.write_text(probe_fragment(stage.code, output="v0", texture_element=texture_element, input_sgprs=(2,)),
+                      encoding="utf-8")
     module = folder / "scene.frag.spv"
     subprocess.run(["glslc", "--target-env=vulkan1.1", source, "-o", module], check=True)
     subprocess.run(["spirv-val", "--target-env", "vulkan1.1", module], check=True)
@@ -54,7 +59,7 @@ def main():
             raise RuntimeError(f"Wrong descriptor affected unexpected pixels: {changed_descriptor}")
         print(json.dumps({
             "environment": environment(),
-            "scope": "synthetic DXBC/XDAT to RDNA2 scalar fragment probe",
+            "scope": "synthetic DXBC/XDAT to RDNA2 fragment with explicit SGPR input",
             "devices": [{"name": row[2], "checked_pixels": 12288, "different_pixels": int(row[5])}
                         for row in fields],
             "validation_errors": 0,

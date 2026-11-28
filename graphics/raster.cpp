@@ -1,6 +1,7 @@
 #include <vulkan/vulkan.h>
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -27,10 +28,23 @@ struct Cleanup {
     }
 };
 
+struct Allocation {
+    VkDeviceMemory handle{};
+    VkDeviceSize bytes{};
+    uint32_t heap{};
+};
+
+static constexpr VkDeviceSize remaining(VkDeviceSize limit, VkDeviceSize used) {
+    return limit - std::min(limit, used);
+}
+static_assert(remaining(100, 80) == 20 && remaining(100, 101) == 0);
+
 struct Gpu {
     VkPhysicalDevice physical;
     VkPhysicalDeviceProperties props{};
     VkPhysicalDeviceMemoryProperties memory{};
+    mutable std::array<VkDeviceSize, VK_MAX_MEMORY_HEAPS> live{};
+    mutable std::array<VkDeviceSize, VK_MAX_MEMORY_HEAPS> peak{};
     bool hasBudget{};
     VkDevice device{};
     VkQueue queue{};
@@ -111,29 +125,52 @@ struct Gpu {
         VK_TRY(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX));
     }
 
-    void allocate(const VkMemoryAllocateInfo& info, VkDeviceMemory& allocation) const {
+    void allocate(const VkMemoryAllocateInfo& info, Allocation& allocation) const {
+        if (allocation.handle || info.memoryTypeIndex >= memory.memoryTypeCount)
+            throw std::runtime_error("Invalid Vulkan allocation target");
         const uint32_t heap = memory.memoryTypes[info.memoryTypeIndex].heapIndex;
-        if (info.allocationSize > memory.memoryHeaps[heap].size)
-            throw std::runtime_error("Allocation exceeds Vulkan heap capacity");
+        if (info.allocationSize > remaining(memory.memoryHeaps[heap].size, live[heap]))
+            throw std::runtime_error("Allocations exceed Vulkan heap capacity");
         if (hasBudget) {
             VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{
                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
             VkPhysicalDeviceMemoryProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
             properties.pNext = &budget;
             vkGetPhysicalDeviceMemoryProperties2(physical, &properties);
-            const auto limit = budget.heapBudget[heap];
-            const auto available = limit - std::min(limit, budget.heapUsage[heap]);
+            const auto available = remaining(budget.heapBudget[heap], budget.heapUsage[heap]);
             if (info.allocationSize > available)
                 throw std::runtime_error("Allocation exceeds available Vulkan heap budget");
         }
-        VK_TRY(vkAllocateMemory(device, &info, nullptr, &allocation));
+        VkDeviceMemory handle{};
+        VK_TRY(vkAllocateMemory(device, &info, nullptr, &handle));
+        allocation = {handle, info.allocationSize, heap};
+        live[heap] += info.allocationSize;
+        peak[heap] = std::max(peak[heap], live[heap]);
+    }
+
+    void release(Allocation& allocation) const noexcept {
+        if (!allocation.handle) return;
+        vkFreeMemory(device, allocation.handle, nullptr);
+        assert(live[allocation.heap] >= allocation.bytes);
+        live[allocation.heap] -= allocation.bytes;
+        allocation = {};
+    }
+
+    void reportMemory(uint32_t index) const {
+        for (uint32_t heap = 0; heap < memory.memoryHeapCount; ++heap) {
+            if (live[heap])
+                throw std::runtime_error("Vulkan allocations outlived the verification scope");
+            if (peak[heap])
+                std::cout << "memory\t" << index << '\t' << heap << '\t' << live[heap]
+                          << '\t' << peak[heap] << '\t' << memory.memoryHeaps[heap].size << '\n';
+        }
     }
 };
 
 struct Buffer {
     VkDevice device;
     VkBuffer buffer{};
-    VkDeviceMemory allocation{};
+    Allocation allocation{};
     void* mapping{};
     VkDeviceSize size;
     bool coherent{};
@@ -145,10 +182,10 @@ struct Buffer {
         bi.size = bytes;
         bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         VK_TRY(vkCreateBuffer(device, &bi, nullptr, &buffer));
-        cleanup.calls.emplace_back([this]{
-            if (mapping) vkUnmapMemory(device, allocation);
+        cleanup.calls.emplace_back([this, owner = &gpu]{
+            if (mapping) vkUnmapMemory(device, allocation.handle);
             vkDestroyBuffer(device, buffer, nullptr);
-            if (allocation) vkFreeMemory(device, allocation, nullptr);
+            owner->release(allocation);
         });
         VkMemoryRequirements mr{};
         vkGetBufferMemoryRequirements(device, buffer, &mr);
@@ -157,15 +194,15 @@ struct Buffer {
         ai.memoryTypeIndex = gpu.type(mr.memoryTypeBits, properties, preferred);
         coherent = gpu.memory.memoryTypes[ai.memoryTypeIndex].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
         gpu.allocate(ai, allocation);
-        VK_TRY(vkBindBufferMemory(device, buffer, allocation, 0));
+        VK_TRY(vkBindBufferMemory(device, buffer, allocation.handle, 0));
         if (properties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
-            VK_TRY(vkMapMemory(device, allocation, 0, VK_WHOLE_SIZE, 0, &mapping));
+            VK_TRY(vkMapMemory(device, allocation.handle, 0, VK_WHOLE_SIZE, 0, &mapping));
     }
 
     void sync(bool flush) const {
         if (coherent) return;
         VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
-        range.memory = allocation;
+        range.memory = allocation.handle;
         range.size = VK_WHOLE_SIZE;
         if (flush) VK_TRY(vkFlushMappedMemoryRanges(device, 1, &range));
         else VK_TRY(vkInvalidateMappedMemoryRanges(device, 1, &range));
@@ -202,7 +239,7 @@ static VkShaderModule shader(VkDevice device, const std::filesystem::path& path,
 struct Image {
     VkDevice device;
     VkImage image{};
-    VkDeviceMemory allocation{};
+    Allocation allocation{};
     VkImageView view{};
     VkExtent3D extent;
     static constexpr VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
@@ -217,10 +254,10 @@ struct Image {
         ii.samples = VK_SAMPLE_COUNT_1_BIT;
         ii.usage = usage;
         VK_TRY(vkCreateImage(device, &ii, nullptr, &image));
-        cleanup.calls.emplace_back([this]{
+        cleanup.calls.emplace_back([this, owner = &gpu]{
             if (view) vkDestroyImageView(device, view, nullptr);
             vkDestroyImage(device, image, nullptr);
-            if (allocation) vkFreeMemory(device, allocation, nullptr);
+            owner->release(allocation);
         });
         VkMemoryRequirements mr{};
         vkGetImageMemoryRequirements(device, image, &mr);
@@ -228,7 +265,7 @@ struct Image {
         ai.memoryTypeIndex = gpu.type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         ai.allocationSize = mr.size;
         gpu.allocate(ai, allocation);
-        VK_TRY(vkBindImageMemory(device, image, allocation, 0));
+        VK_TRY(vkBindImageMemory(device, image, allocation.handle, 0));
         VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
         vi.image = image;
         vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
@@ -387,6 +424,10 @@ static size_t raster(Gpu& gpu, const std::filesystem::path& shaders) {
     VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     li.setLayoutCount = static_cast<uint32_t>(textureSet.layouts.size());
     li.pSetLayouts = textureSet.layouts.data();
+    const std::array<uint32_t, 4> shaderInput{2, 0, 0, 0};
+    VkPushConstantRange shaderRange{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(shaderInput)};
+    li.pushConstantRangeCount = 1;
+    li.pPushConstantRanges = &shaderRange;
     VkPipelineLayout layout{};
     VK_TRY(vkCreatePipelineLayout(device, &li, nullptr, &layout));
     cleanup.calls.emplace_back([=]{ vkDestroyPipelineLayout(device, layout, nullptr); });
@@ -437,6 +478,7 @@ static size_t raster(Gpu& gpu, const std::filesystem::path& shaders) {
         vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline);
         vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,layout,0,
                                 static_cast<uint32_t>(textureSet.sets.size()),textureSet.sets.data(),0,nullptr);
+        vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(shaderInput), shaderInput.data());
         vkCmdDraw(cmd,3,1,0,0);
         vkCmdEndRenderPass(cmd);
         VkBufferImageCopy region{};
@@ -574,6 +616,8 @@ static void run(const std::filesystem::path& shaders, bool validation, int selec
     for (uint32_t i = 0; i < count; ++i) if (gpus[i])
         for (uint32_t j = 0; j < count; ++j) if (gpus[j])
             transfer(*gpus[i], *gpus[j], i, j);
+    for (uint32_t i = 0; i < count; ++i) if (gpus[i])
+        gpus[i]->reportMemory(i);
 }
 
 int main(int argc, char** argv) {

@@ -29,6 +29,10 @@ DXContainer alanları LLVM belgesinden, RDNA2 talimat alanları AMD ISA belgesin
 
 DXC testinin Vulkan planı kaynak görünümünü, descriptor dizisi uzunluğunu ve shader aşaması görünürlüğünü korur. Referans sahnesi iki sampled image içeren set 0/binding 2 ve ayrı sampler için set 1/binding 0 kullanır. Doğru dizi elemanı iki GPU'da 12.288/12.288 eşleşti. Yanlış dizi elemanı Radeon'da 3.456 pikseli değiştirdi. [Windows v3 raporu](windows-descriptor-array-reference.json)
 
+Vulkan bellek denetimi her GPU ve yığın için canlı ve tepe ayırma baytlarını izler. Fiziksel kapasite ile varsa sürücü bütçesi ayrı denetlenir. Referans ve aktarım testleri bittikten sonra tüm izlenen ayırmaların serbest bırakılması gerekir. [Windows bellek raporu](windows-heap-accounting.json)
+
+RDNA2 fixture artık s2 girişini Vulkan push constant ile alıyor. İşaretli ve işaretsiz scalar bitfield işlemleri, sınır genişliği, SCC güncellemesi ve negatif descriptor kontrolü sentetik sahnede doğrulandı. Başlangıç SGPR eşlemesi bu fixture'a ait. Gerçek başlığın kaynak verisi ve wave durumu henüz bağlanmadı.
+
 [windows-descriptor-reference.json](windows-descriptor-reference.json), sentetik sahnenin ikinci sürümünü kaydeder. GLSL örnekleme, ayrı sampled-image ve sampler descriptor'larını sırasıyla binding 3 ve 7 üzerinden kullanır. Windows'ta her GPU 12.288 pikselin tamamını doğru çizdi. Synchronization validation sıfır hata verdi. Hatalı shader kontrolü 3.456 farkı yakaladı. Dosya Xbox shader dönüşümü veya oyun sahnesi için sonuç içermez.
 
 [windows-reference.json](windows-reference.json) senkronizasyon doğrulaması açıkken AMD 1002:1636 ve NVIDIA 10de:25a2 üzerinde ayrı ayrı 12.288 doğru piksel ve sıfır Vulkan hatası kaydetti. Negatif kontrol öngörülen 3.456 pikseli yakaladı. Her aygıt çiftinde 5 ölçümlü aktarım doğrulandı.

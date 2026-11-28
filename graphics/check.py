@@ -12,7 +12,7 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parent
-BUILD = ROOT / "build" / "compiled"
+BUILD = Path(os.environ.get("RIKO_GPU_BUILD_DIR", ROOT / "build" / "compiled")).resolve()
 
 
 def cmake():
@@ -73,7 +73,8 @@ def main():
     args = parser.parse_args()
     result = dict(status="failed", environment=environment(), utc=datetime.now(timezone.utc).isoformat(),
                   validation_requested=not args.no_validation, sync_validation=not args.no_validation,
-                  scene="sampled_triangle_128x96_descriptor_arrays_v3", devices=[], staged_transfers=[])
+                  scene="sampled_triangle_128x96_descriptor_arrays_v3", devices=[], staged_transfers=[],
+                  memory_heaps=[])
     try:
         command = [str(build()), str(BUILD), "off" if args.no_validation else "on"]
         if args.gpu is not None:
@@ -95,6 +96,10 @@ def main():
                 batches[int(source), int(target), int(size)].append(float(ms))
             elif parts[0] == "validation_errors":
                 result["validation_errors"] = int(parts[1]) if not args.no_validation else None
+            elif parts[0] == "memory":
+                idx, heap, live, peak, capacity = map(int, parts[1:])
+                result["memory_heaps"].append(dict(index=idx, heap=heap, live_bytes=live,
+                                                   peak_bytes=peak, capacity_bytes=capacity))
             else:
                 print(line, file=sys.stderr)
         for (source, target, size), times in batches.items():
@@ -103,6 +108,10 @@ def main():
                 verified_samples=len(times), ms=times, median_ms=median, median_MiB_s=size*1000/(2**20*median)))
         if process.returncode:
             raise RuntimeError(f"Vulkan test exited {process.returncode}: {process.stderr[-1000:]}")
+        heaps = result["memory_heaps"]
+        if ({x["index"] for x in heaps} != {x["index"] for x in result["devices"]}
+                or any(x["live_bytes"] or not 0 < x["peak_bytes"] <= x["capacity_bytes"] for x in heaps)):
+            raise RuntimeError("Incomplete or inconsistent Vulkan allocation accounting")
         if not result["devices"] or len(batches) != len(result["devices"])**2 or any(len(x) != 5 for x in batches.values()):
             raise RuntimeError("Incomplete test output")
         negative_cmd = [command[0], str(BUILD / "negative"), command[2], str(result["devices"][0]["index"])]

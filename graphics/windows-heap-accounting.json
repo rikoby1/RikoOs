@@ -1,0 +1,129 @@
+{
+  "status": "passed",
+  "environment": "windows",
+  "utc": "2026-11-28T21:47:16.245452+00:00",
+  "validation_requested": true,
+  "sync_validation": true,
+  "scene": "sampled_triangle_128x96_descriptor_arrays_v3",
+  "devices": [
+    {
+      "index": 0,
+      "name": "AMD Radeon(TM) Graphics",
+      "vendor_id": "0x1002",
+      "device_id": "0x1636",
+      "pixels_checked": 12288,
+      "driver_version_raw": 8388801,
+      "api_version_raw": 4202678,
+      "mismatched_pixels": 0
+    },
+    {
+      "index": 1,
+      "name": "NVIDIA GeForce RTX 3050 Laptop GPU",
+      "vendor_id": "0x10de",
+      "device_id": "0x25a2",
+      "pixels_checked": 12288,
+      "driver_version_raw": 2584608768,
+      "api_version_raw": 4211039,
+      "mismatched_pixels": 0
+    }
+  ],
+  "staged_transfers": [
+    {
+      "source": 0,
+      "target": 0,
+      "bytes_per_sample": 4194304,
+      "verified_samples": 5,
+      "ms": [
+        2.7614,
+        2.4158,
+        2.2469,
+        2.5388,
+        2.2004
+      ],
+      "median_ms": 2.4158,
+      "median_MiB_s": 1655.7662058117394
+    },
+    {
+      "source": 0,
+      "target": 1,
+      "bytes_per_sample": 4194304,
+      "verified_samples": 5,
+      "ms": [
+        2.4942,
+        2.3684,
+        2.5487,
+        2.3777,
+        2.4099
+      ],
+      "median_ms": 2.4099,
+      "median_MiB_s": 1659.819909539815
+    },
+    {
+      "source": 1,
+      "target": 0,
+      "bytes_per_sample": 4194304,
+      "verified_samples": 5,
+      "ms": [
+        2.557,
+        2.6089,
+        3.4992,
+        2.6169,
+        2.5946
+      ],
+      "median_ms": 2.6089,
+      "median_MiB_s": 1533.2132316301888
+    },
+    {
+      "source": 1,
+      "target": 1,
+      "bytes_per_sample": 4194304,
+      "verified_samples": 5,
+      "ms": [
+        2.4861,
+        2.7452,
+        2.4635,
+        2.85,
+        2.5394
+      ],
+      "median_ms": 2.5394,
+      "median_MiB_s": 1575.1752382452548
+    }
+  ],
+  "memory_heaps": [
+    {
+      "index": 0,
+      "heap": 0,
+      "live_bytes": 0,
+      "peak_bytes": 8388608,
+      "capacity_bytes": 268435456
+    },
+    {
+      "index": 0,
+      "heap": 1,
+      "live_bytes": 0,
+      "peak_bytes": 12582912,
+      "capacity_bytes": 8010072064
+    },
+    {
+      "index": 1,
+      "heap": 0,
+      "live_bytes": 0,
+      "peak_bytes": 8388608,
+      "capacity_bytes": 4154458112
+    },
+    {
+      "index": 1,
+      "heap": 1,
+      "live_bytes": 0,
+      "peak_bytes": 12582912,
+      "capacity_bytes": 8279134208
+    }
+  ],
+  "validation_errors": 0,
+  "negative_control": {
+    "gpu": 0,
+    "expected_wrong_pixels": 3456,
+    "observed_wrong_pixels": 3456,
+    "rejected": true
+  }
+}

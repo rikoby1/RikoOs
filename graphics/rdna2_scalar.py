@@ -9,14 +9,17 @@ class UnsupportedInstruction(ValueError):
     pass
 
 
-def lower(code, *, output="s0"):
+def lower(code, *, output="s0", input_sgprs=()):
     """Lower initialized SGPR operations and return GLSL statements."""
     if not code or len(code) % 4 or len(code) > 65536:
         raise ValueError("Invalid RDNA2 scalar program size")
     words = iter(enumerate(v for (v,) in struct.iter_unpack("<I", code)))
-    initialized = set()
+    if (len(input_sgprs) > 4 or any(type(reg) is not int or not 0 <= reg <= 105 for reg in input_sgprs)
+            or len(set(input_sgprs)) != len(input_sgprs)):
+        raise ValueError("Invalid guest SGPR input map")
+    initialized = set(input_sgprs)
     vectors = set()
-    statements = []
+    statements = [f"uint s{reg} = rdna_input.sgpr[{slot}];" for slot, reg in enumerate(input_sgprs)]
     carry_written = False
     scratch_written = False
     if output not in ("s0", "v0"):
@@ -95,14 +98,27 @@ def lower(code, *, output="s0"):
         elif word & 0xff800000 == 0xb0000000:  # S_MOVK_I32
             value = ((word & 0xffff) ^ 0x8000) - 0x8000
             statements.append(f"{declaration}s{destination} = 0x{value & 0xffffffff:08x}u;")
-        elif word & 0xff800000 == 0x80000000:  # S_ADD_U32
+        elif word & 0xff800000 in (0x80000000, 0x93800000, 0x94000000):
             lhs, rhs = word & 255, (word >> 8) & 255
             lhs_text = source(lhs)
             rhs_text = lhs_text if lhs == rhs == 255 else source(rhs)
-            temporary = f"sum{index}"
-            statements.append(f"uint {temporary} = {lhs_text} + {rhs_text};")
+            scalar_op = word & 0xff800000
+            if scalar_op == 0x80000000:  # S_ADD_U32
+                temporary = f"sum{index}"
+                statements.append(f"uint {temporary} = {lhs_text} + {rhs_text};")
+                condition = f"{temporary} < {lhs_text}"
+            else:  # S_BFE_U32 / S_BFE_I32
+                temporary = f"field{index}"
+                offset, width = f"lo{index}", f"width{index}"
+                statements.append(f"int {offset} = int({rhs_text} & 31u);")
+                # GLSL requires offset + width <= 32. RDNA shifts beyond the
+                # remaining bits contribute zero or sign padding respectively.
+                statements.append(f"int {width} = min(int(({rhs_text} >> 16u) & 127u), 32 - {offset});")
+                value = f"int({lhs_text})" if scalar_op == 0x94000000 else lhs_text
+                statements.append(f"uint {temporary} = uint(bitfieldExtract({value}, {offset}, {width}));")
+                condition = f"{temporary} != 0u"
             carry_decl = "" if carry_written else "uint "
-            statements.append(f"{carry_decl}scc = uint({temporary} < {lhs_text});")
+            statements.append(f"{carry_decl}scc = uint({condition});")
             statements.append(f"{declaration}s{destination} = {temporary};")
             carry_written = True
         else:
@@ -111,16 +127,18 @@ def lower(code, *, output="s0"):
     raise UnsupportedInstruction("Missing S_ENDPGM")
 
 
-def probe_fragment(code, output="s0", texture_element=1):
+def probe_fragment(code, output="s0", texture_element=1, input_sgprs=()):
     """Expose a synthetic register as a texture indexing parameter."""
-    body = "\n".join("    " + line for line in lower(code, output=output))
+    body = "\n".join("    " + line for line in lower(code, output=output, input_sgprs=input_sgprs))
     if texture_element not in (0, 1):
         raise ValueError("Unsupported probe texture element")
+    inputs = "layout(push_constant) uniform RdnaInputs { uint sgpr[4]; } rdna_input;\n" if input_sgprs else ""
     return (
         "#version 450\n"
         "layout(location=0) out vec4 color;\n"
         "layout(set=0, binding=2) uniform texture2D referenceTextures[2];\n"
         "layout(set=1, binding=0) uniform sampler referenceSampler;\n"
+        f"{inputs}"
         "void main() {\n"
         f"{body}\n"
         "    ivec2 tile = ivec2(gl_FragCoord.xy) / 8;\n"

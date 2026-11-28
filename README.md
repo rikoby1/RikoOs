@@ -27,6 +27,8 @@ Run the GPU command before the OS suite to exercise the console's real GPU actio
 
 The native gateway test requires x86-64 and `rustc` with a working host linker. It runs an original mapped PE, a Win64/SysV argument probe, and Scarlett-style storage vtables. Its recorded host run is Windows. The Debian build recipe runs the same suite before image creation.
 
+From a Debian WSL2 terminal, `bash os/wsl-build.sh --check` runs the native and Python checks on the distro filesystem. Use `--iso` to attempt a Live image with the installed build prerequisites. Logs and any verified ISO are written under `.build/linux/` in the source checkout.
+
 With `dxc` on PATH, run `python -m graphics.check_descriptors` to compile and inspect synthetic D3D12 1.0 and 1.1 root signatures.
 
 ## Build the Debian Live ISO
@@ -44,11 +46,11 @@ The build recipe writes an ISO and SHA-256 checksum under `os/build-*/`. Test th
 
 | Area | Result | Scope |
 | --- | --- | --- |
-| Runtime and shader formats | 53 Python tests and 4 compiled gateway tests passed on Windows | Synthetic mapped PE execution, TLS and IAT, storage vtables, physical page budgets, shader containers, descriptor tables and saves |
+| Runtime and shader formats | 63 Python tests passed, 1 Linux-specific test skipped, and 5 compiled gateway tests passed on Windows | Synthetic mapped PE with ordered TLS and Win32 IAT binding, storage, read-only file calls, shader containers and descriptor tables |
 | Host probe | 3 tests passed | Synthetic package inventory and probe behavior. A local Windows probe also confirmed both GPUs and sampled USB I/O |
 | Live-system components | 10 tests passed | Windows-hosted storage policy fixtures, Tk, PCM and controller events. Linux boot and physical devices remain open |
 | Vulkan | 12,288 matching pixels per GPU, zero validation errors, 3,456 differences detected in the wrong-shader control | Synthetic textured triangle with separate texture and sampler descriptors on Radeon and RTX 3050 under Windows |
-| RDNA2 lowering probe | 12,288 matching pixels per GPU, zero validation errors, 1,872 differences after changing the scalar input | Original DXContainer fixture through RDNA2 scalar lowering, SPIR-V and Vulkan on Windows |
+| RDNA2 lowering probe | 12,288 matching pixels per GPU, zero validation errors, 1,728 differences for alternate ISA input and 3,456 for the wrong descriptor element | Original DXContainer fixture through selected RDNA2 scalar and vector operations, SPIR-V and Vulkan on Windows |
 
 Open issues include Linux execution verification, binding the native runtime to a game title, lazy delay-load dispatch, BCPack, full xmem semantics, Xbox shader instruction and resource coverage, physical Linux drivers, game audio and controls, and game save/load. There are no verified gameplay FPS figures.
 

@@ -238,10 +238,11 @@ struct Image {
     }
 };
 
-static void uploadTexture(Gpu& gpu, const Image& texture) {
+static void uploadTexture(Gpu& gpu, const Image& texture, bool reference) {
     Buffer staging(gpu,16,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
     const uint8_t texels[]{0,255,0,255, 255,255,0,255, 255,255,0,255, 0,255,0,255};
-    std::memcpy(staging.mapping, texels, sizeof(texels));
+    const uint8_t negative[]{255,0,255,255, 255,0,255,255, 255,0,255,255, 255,0,255,255};
+    std::memcpy(staging.mapping, reference ? texels : negative, sizeof(texels));
     staging.sync(true);
     gpu.submit([&](VkCommandBuffer cmd) {
         VkImageMemoryBarrier layout{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -267,30 +268,33 @@ static void uploadTexture(Gpu& gpu, const Image& texture) {
 }
 
 struct TextureSet {
-    VkDescriptorSetLayout layout{};
-    VkDescriptorSet set{};
+    std::array<VkDescriptorSetLayout, 2> layouts{};
+    std::array<VkDescriptorSet, 2> sets{};
     Cleanup cleanup;
 
-    TextureSet(VkDevice device, const Image& texture) {
+    TextureSet(VkDevice device, const Image& texture, const Image& negative) {
         VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
         si.minFilter = si.magFilter = VK_FILTER_NEAREST;
         VkSampler sampler{};
         VK_TRY(vkCreateSampler(device,&si,nullptr,&sampler));
         cleanup.calls.emplace_back([=]{ vkDestroySampler(device,sampler,nullptr); });
         const std::array<VkDescriptorSetLayoutBinding, 2> bindings{{
-            {3, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-            {7, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {2, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {0, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         }};
-        VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        li.bindingCount = static_cast<uint32_t>(bindings.size());
-        li.pBindings = bindings.data();
-        VK_TRY(vkCreateDescriptorSetLayout(device,&li,nullptr,&layout));
-        cleanup.calls.emplace_back([this,device]{ vkDestroyDescriptorSetLayout(device,layout,nullptr); });
+        for (size_t i = 0; i < layouts.size(); ++i) {
+            VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+            li.bindingCount = 1;
+            li.pBindings = &bindings[i];
+            VK_TRY(vkCreateDescriptorSetLayout(device,&li,nullptr,&layouts[i]));
+            const auto layout = layouts[i];
+            cleanup.calls.emplace_back([=]{ vkDestroyDescriptorSetLayout(device,layout,nullptr); });
+        }
         const std::array<VkDescriptorPoolSize, 2> sizes{{
-            {bindings[0].descriptorType, 1}, {bindings[1].descriptorType, 1},
+            {bindings[0].descriptorType, 2}, {bindings[1].descriptorType, 1},
         }};
         VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        pi.maxSets = 1;
+        pi.maxSets = static_cast<uint32_t>(sets.size());
         pi.poolSizeCount = static_cast<uint32_t>(sizes.size());
         pi.pPoolSizes = sizes.data();
         VkDescriptorPool pool{};
@@ -298,10 +302,11 @@ struct TextureSet {
         cleanup.calls.emplace_back([=]{ vkDestroyDescriptorPool(device,pool,nullptr); });
         VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         ai.descriptorPool = pool;
-        ai.pSetLayouts = &layout;
-        ai.descriptorSetCount = 1;
-        VK_TRY(vkAllocateDescriptorSets(device,&ai,&set));
-        const std::array<VkDescriptorImageInfo, 2> descriptors{{
+        ai.pSetLayouts = layouts.data();
+        ai.descriptorSetCount = static_cast<uint32_t>(sets.size());
+        VK_TRY(vkAllocateDescriptorSets(device,&ai,sets.data()));
+        const std::array<VkDescriptorImageInfo, 3> descriptors{{
+            {VK_NULL_HANDLE, negative.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
             {VK_NULL_HANDLE, texture.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
             {sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED},
         }};
@@ -309,11 +314,11 @@ struct TextureSet {
         for (size_t i = 0; i < writes.size(); ++i) {
             auto& write = writes[i];
             write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            write.dstSet = set;
+            write.dstSet = sets[i];
             write.dstBinding = bindings[i].binding;
             write.descriptorType = bindings[i].descriptorType;
-            write.descriptorCount = 1;
-            write.pImageInfo = &descriptors[i];
+            write.descriptorCount = bindings[i].descriptorCount;
+            write.pImageInfo = &descriptors[i == 0 ? 0 : 2];
         }
         vkUpdateDescriptorSets(device,static_cast<uint32_t>(writes.size()),writes.data(),0,nullptr);
     }
@@ -325,8 +330,10 @@ static size_t raster(Gpu& gpu, const std::filesystem::path& shaders) {
     VkDevice device = gpu.device;
     Image target(gpu,{w,h,1},VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
     Image texture(gpu,{2,2,1},VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
-    uploadTexture(gpu, texture);
-    TextureSet textureSet(device, texture);
+    Image negative(gpu,{2,2,1},VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    uploadTexture(gpu, texture, true);
+    uploadTexture(gpu, negative, false);
+    TextureSet textureSet(device, texture, negative);
     Cleanup cleanup;
 
     VkAttachmentDescription attachment{};
@@ -378,8 +385,8 @@ static size_t raster(Gpu& gpu, const std::filesystem::path& shaders) {
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
     stages[1].module = shader(device, shaders / "scene.frag.spv", cleanup);
     VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-    li.setLayoutCount = 1;
-    li.pSetLayouts = &textureSet.layout;
+    li.setLayoutCount = static_cast<uint32_t>(textureSet.layouts.size());
+    li.pSetLayouts = textureSet.layouts.data();
     VkPipelineLayout layout{};
     VK_TRY(vkCreatePipelineLayout(device, &li, nullptr, &layout));
     cleanup.calls.emplace_back([=]{ vkDestroyPipelineLayout(device, layout, nullptr); });
@@ -428,7 +435,8 @@ static size_t raster(Gpu& gpu, const std::filesystem::path& shaders) {
         begin.pClearValues = &clear;
         vkCmdBeginRenderPass(cmd, &begin, VK_SUBPASS_CONTENTS_INLINE);
         vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline);
-        vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,layout,0,1,&textureSet.set,0,nullptr);
+        vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,layout,0,
+                                static_cast<uint32_t>(textureSet.sets.size()),textureSet.sets.data(),0,nullptr);
         vkCmdDraw(cmd,3,1,0,0);
         vkCmdEndRenderPass(cmd);
         VkBufferImageCopy region{};

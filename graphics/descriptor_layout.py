@@ -7,6 +7,14 @@ from .shader_container import ShaderFormatError, checked_ranges, container_parts
 APPEND = 0xffffffff
 MAX_DESCRIPTORS = 4096
 TYPES = ("srv", "uav", "cbv", "sampler")
+STAGES = {"vertex": 1, "tess_control": 2, "tess_evaluation": 3, "geometry": 4,
+          "fragment": 5, "task": 6, "mesh": 7, "compute": None}
+VIEWS = {
+    "srv": {"sampled_image", "uniform_texel_buffer", "storage_buffer"},
+    "uav": {"storage_image", "storage_texel_buffer", "storage_buffer"},
+    "cbv": {"uniform_buffer"},
+    "sampler": {"sampler"},
+}
 
 
 @dataclass(frozen=True)
@@ -25,11 +33,16 @@ class DescriptorTable:
     ranges: tuple[DescriptorRange, ...]
 
     def resolve(self, kind, space, register):
+        return self.resolve_span(kind, space, register, 1)
+
+    def resolve_span(self, kind, space, register, count):
+        if count < 1:
+            raise ValueError("Descriptor array must contain at least one element")
         for item in self.ranges:
             delta = register - item.register
-            if item.kind == kind and item.space == space and 0 <= delta < item.count:
+            if item.kind == kind and item.space == space and 0 <= delta <= item.count - count:
                 return item.heap_offset + delta
-        raise KeyError((kind, space, register))
+        raise KeyError((kind, space, register, count))
 
 
 @dataclass(frozen=True)
@@ -37,6 +50,64 @@ class RootLayout:
     version: int
     flags: int
     tables: tuple[DescriptorTable, ...]
+
+
+@dataclass(frozen=True)
+class ShaderResource:
+    kind: str
+    space: int
+    register: int
+    count: int
+    view: str
+    stage: str
+
+
+@dataclass(frozen=True)
+class VulkanBinding:
+    set_index: int
+    binding: int
+    count: int
+    view: str
+    stages: frozenset[str]
+
+
+def plan_vulkan_bindings(layout, resources):
+    """Resolve declared shader resources. Bindings use heap offsets within their root table."""
+    slots = {}
+    occupied = {}
+    for resource in resources:
+        if resource.stage not in STAGES or resource.view not in VIEWS.get(resource.kind, ()):
+            raise ShaderFormatError("Unsupported resource view or shader stage")
+        matches = []
+        visibility = STAGES[resource.stage]
+        for index, table in enumerate(layout.tables):
+            if table.visibility not in (0, visibility):
+                continue
+            try:
+                offset = table.resolve_span(resource.kind, resource.space, resource.register, resource.count)
+            except KeyError:
+                continue
+            matches.append((index, offset))
+        if len(matches) != 1:
+            raise ShaderFormatError("Shader resource must resolve to exactly one visible root table")
+        key = matches[0]
+        old = slots.get(key)
+        if old is None:
+            span = set(range(key[1], key[1] + resource.count))
+            used = occupied.setdefault(key[0], set())
+            if used & span:
+                raise ShaderFormatError("Vulkan binding spans overlap")
+            used.update(span)
+            slots[key] = (resource, {resource.stage})
+        else:
+            previous, stages = old
+            if (resource.kind, resource.space, resource.register, resource.count, resource.view) != (
+                previous.kind, previous.space, previous.register, previous.count, previous.view
+            ):
+                raise ShaderFormatError("Conflicting views for one Vulkan binding")
+            stages.add(resource.stage)
+    return tuple(VulkanBinding(*key, resource.count, resource.view, frozenset(stages))
+                 for key, (resource, stages) in sorted(slots.items()))
 
 
 def read_descriptor_tables(blob):

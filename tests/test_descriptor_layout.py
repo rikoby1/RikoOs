@@ -1,7 +1,8 @@
 import struct
 import unittest
+from dataclasses import replace
 
-from graphics.descriptor_layout import APPEND, read_descriptor_tables
+from graphics.descriptor_layout import APPEND, ShaderResource, plan_vulkan_bindings, read_descriptor_tables
 from graphics.shader_container import ShaderFormatError
 
 
@@ -38,3 +39,22 @@ class DescriptorLayoutTests(unittest.TestCase):
             read_descriptor_tables(fixture(second=2))
         with self.assertRaisesRegex(ShaderFormatError, "separate tables"):
             read_descriptor_tables(fixture(second_kind=3))
+
+    def test_vulkan_plan_preserves_view_type_array_and_stage_visibility(self):
+        layout = read_descriptor_tables(fixture())
+        texture = ShaderResource("srv", 4, 3, 2, "sampled_image", "fragment")
+        sampler = ShaderResource("sampler", 2, 7, 1, "sampler", "fragment")
+        plan = plan_vulkan_bindings(layout, [texture, sampler, replace(sampler, stage="vertex")])
+        self.assertEqual([(x.set_index, x.binding, x.count, x.view, x.stages) for x in plan], [
+            (0, 2, 2, "sampled_image", {"fragment"}), (1, 0, 1, "sampler", {"fragment", "vertex"}),
+        ])
+
+    def test_rejects_wrong_stage_out_of_range_array_and_wrong_view(self):
+        layout = read_descriptor_tables(fixture())
+        texture = ShaderResource("srv", 4, 3, 2, "sampled_image", "fragment")
+        for invalid in (replace(texture, stage="vertex"), replace(texture, count=3),
+                        replace(texture, view="storage_image")):
+            with self.subTest(resource=invalid), self.assertRaises(ShaderFormatError):
+                plan_vulkan_bindings(layout, [invalid])
+        with self.assertRaisesRegex(ShaderFormatError, "overlap"):
+            plan_vulkan_bindings(layout, [texture, replace(texture, register=4, count=1)])

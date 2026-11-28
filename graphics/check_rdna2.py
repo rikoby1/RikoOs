@@ -12,13 +12,16 @@ from .rdna2_scalar import probe_fragment
 from .shader_container import extract_native_stages
 
 
-def compile_probe(folder, addend):
-    # Literal NOP, instruction prefetch hint, scalar move and add, end program.
-    isa = struct.pack("<8I", 0xd5800000, 255 << 18, 0xbf810000, 0xbfa00002, 0xbe8103ff, 1,
-                      0x80000001 | ((128 + addend) << 8), 0xbf810000)
+def compile_probe(folder, addend, texture_element=1):
+    # Record literal NOP, prefetch hint, write/read flat scratch, add, move,
+    # shift and mask a VGPR to expose the translated result.
+    isa = struct.pack("<12I", 0xd5800000, 255 << 18, 0xbf810000, 0xbfa00002,
+                      0xba80f814, 0, 0xb901f814,
+                      0x80000001 | ((128 + addend) << 8), 0x7e020200,
+                      0x34000281, 0x36000083, 0xbf810000)
     source = folder / "probe.frag"
     stage, = extract_native_stages(make_container(isa))
-    source.write_text(probe_fragment(stage.code), encoding="utf-8")
+    source.write_text(probe_fragment(stage.code, output="v0", texture_element=texture_element), encoding="utf-8")
     module = folder / "scene.frag.spv"
     subprocess.run(["glslc", "--target-env=vulkan1.1", source, "-o", module], check=True)
     subprocess.run(["spirv-val", "--target-env", "vulkan1.1", module], check=True)
@@ -36,19 +39,27 @@ def main():
             raise RuntimeError(correct.stdout + correct.stderr)
         if "validation_errors\t0" not in correct.stdout.splitlines():
             raise RuntimeError("Missing clean Vulkan validation result")
-        compile_probe(folder, 2)
-        changed = subprocess.run([binary, folder, "on", fields[0][1]],
+        def verify_difference(addend, texture_element):
+            compile_probe(folder, addend, texture_element)
+            run = subprocess.run([binary, folder, "on", fields[0][1]],
                                  text=True, capture_output=True, timeout=60)
-        raster = next((line.split("\t") for line in changed.stdout.splitlines() if line.startswith("raster\t")), [])
-        if changed.returncode != 1 or "Raster output differs" not in changed.stderr or not raster or not int(raster[5]):
-            raise RuntimeError("Changing the RDNA2 input failed to change pixels: " + changed.stderr)
+            raster = next((line.split("\t") for line in run.stdout.splitlines() if line.startswith("raster\t")), [])
+            if run.returncode != 1 or "Raster output differs" not in run.stderr or not raster or not int(raster[5]):
+                raise RuntimeError("Negative probe failed to change pixels: " + run.stderr)
+            return {"device": raster[2], "different_pixels": int(raster[5])}
+
+        changed_input = verify_difference(2, 1)
+        changed_descriptor = verify_difference(1, 0)
+        if changed_descriptor["different_pixels"] != 3456:
+            raise RuntimeError(f"Wrong descriptor affected unexpected pixels: {changed_descriptor}")
         print(json.dumps({
             "environment": environment(),
             "scope": "synthetic DXBC/XDAT to RDNA2 scalar fragment probe",
             "devices": [{"name": row[2], "checked_pixels": 12288, "different_pixels": int(row[5])}
                         for row in fields],
             "validation_errors": 0,
-            "changed_input": {"device": raster[2], "different_pixels": int(raster[5])},
+            "changed_input": changed_input,
+            "changed_descriptor": changed_descriptor,
         }, ensure_ascii=True))
 
 

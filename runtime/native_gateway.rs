@@ -2,6 +2,7 @@
 #![cfg(target_arch = "x86_64")]
 
 mod native_storage;
+mod native_win32;
 
 type HostDispatch = extern "C" fn(u32, u64, u64, u64, u64, u64, u64) -> u32;
 type GuestImport = extern "win64" fn(&FixtureModule, u32, u64, u64, u64, u64, u64, u64) -> u32;
@@ -141,6 +142,16 @@ pub extern "C" fn riko_fixture_import() -> usize {
     fixture_hash as extern "win64" fn(u32) -> u32 as usize
 }
 
+#[no_mangle]
+pub extern "C" fn riko_win32_export(id: u32) -> usize {
+    native_win32::address(id)
+}
+
+#[no_mangle]
+pub extern "C" fn riko_probe_win32() -> u32 {
+    native_win32::probe()
+}
+
 /// # Safety
 /// Valid only for the test's sealed synthetic mapping. Each offset must point
 /// to an executable function with the stated Win64 signature in that mapping.
@@ -148,11 +159,18 @@ pub extern "C" fn riko_fixture_import() -> usize {
 pub unsafe extern "C" fn riko_start_mapped_fixture(
     base: usize,
     entry: usize,
-    callback: usize,
+    callbacks: *const usize,
+    count: usize,
 ) -> u32 {
-    let attach: extern "win64" fn(usize, u32, usize) =
-        unsafe { std::mem::transmute(base + callback) };
+    if base == 0 || callbacks.is_null() || count > 64 {
+        return 0x8007_0057;
+    }
+    // The caller checks all RVAs against the sealed mapping before entry.
+    for &rva in unsafe { std::slice::from_raw_parts(callbacks, count) } {
+        let attach: extern "win64" fn(usize, u32, usize) =
+            unsafe { std::mem::transmute(base + rva) };
+        attach(base, PROCESS_ATTACH, 0);
+    }
     let start: extern "win64" fn() -> u32 = unsafe { std::mem::transmute(base + entry) };
-    attach(base, PROCESS_ATTACH, 0);
     start()
 }

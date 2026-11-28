@@ -1,0 +1,122 @@
+"""Read-only host asset handles for the guest Win32 file ABI."""
+from contextlib import contextmanager
+import os
+from pathlib import Path
+import stat
+from threading import Lock
+
+from .stream import MAX_REQUEST
+
+
+class InvalidAssetHandle(ValueError):
+    pass
+
+
+class AssetFiles:
+    def __init__(self, root, drive="D:", max_handles=4096):
+        self.root = Path(root).resolve(strict=True)
+        self.drive = drive.casefold()
+        if not self.root.is_dir() or len(drive) != 2 or not drive[0].isascii() or not drive[0].isalpha() or drive[1] != ":":
+            raise ValueError("Invalid read-only asset mount")
+        if max_handles < 1:
+            raise ValueError("Expected a positive asset handle limit")
+        self.max_handles = max_handles
+        self._files = {}
+        self._next_handle = 4
+        self._lock = Lock()
+
+    def _segments(self, guest_path):
+        path = guest_path.replace("/", "\\")
+        if path[:2].casefold() != self.drive or path[2:3] != "\\":
+            raise ValueError("Path is outside the guest asset drive")
+        components = path[3:].split("\\")
+        if any(not c or c.endswith((".", " ")) or any(ch in '<>:"|?*\0' or ord(ch) < 32 for ch in c)
+               for c in components):
+            raise ValueError("Invalid asset path component")
+        return components
+
+    @staticmethod
+    def _match(names, wanted):
+        matches = [name for name in names if name.casefold() == wanted.casefold()]
+        if len(matches) != 1:
+            raise FileNotFoundError("Asset component missing or ambiguous")
+        return matches[0]
+
+    def _open_fd(self, components):
+        if os.name == "posix":
+            # Directory-relative opens prevent replacement with symlinks between lookup and open.
+            dirs = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            directory = os.open(self.root, dirs)
+            try:
+                for component in components[:-1]:
+                    name = self._match(os.listdir(directory), component)
+                    child = os.open(name, dirs, dir_fd=directory)
+                    os.close(directory)
+                    directory = child
+                name = self._match(os.listdir(directory), components[-1])
+                return os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            finally:
+                os.close(directory)
+
+        path = self.root
+        for component in components:
+            path = path / self._match((entry.name for entry in path.iterdir()), component)
+            flags = path.lstat()
+            if stat.S_ISLNK(flags.st_mode) or getattr(flags, "st_file_attributes", 0) & 0x400:
+                raise ValueError("Asset path contains a link or reparse point")
+        if not path.resolve(strict=True).is_relative_to(self.root):
+            raise ValueError("Path is outside the host asset root")
+        return os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+
+    def open(self, guest_path):
+        components = self._segments(guest_path)
+        with self._lock:
+            if len(self._files) >= self.max_handles:
+                raise OSError("Asset handle limit reached")
+            fd = self._open_fd(components)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise ValueError("Asset is not a regular file")
+                stream = os.fdopen(fd, "rb")
+            except BaseException:
+                os.close(fd)
+                raise
+            handle = self._next_handle
+            self._next_handle += 1
+            self._files[handle] = stream
+            return handle
+
+    @contextmanager
+    def _stream(self, handle):
+        with self._lock:
+            stream = self._files.get(handle)
+            if stream is None:
+                raise InvalidAssetHandle("Invalid asset handle")
+            yield stream
+
+    def size(self, handle):
+        with self._stream(handle) as stream:
+            return os.fstat(stream.fileno()).st_size
+
+    def read(self, handle, size):
+        if not 0 <= size <= MAX_REQUEST:
+            raise ValueError("Asset read exceeds the host limit")
+        with self._stream(handle) as stream:
+            return stream.read(size)
+
+    def seek(self, handle, offset, origin):
+        with self._stream(handle) as stream:
+            if origin == os.SEEK_CUR:
+                offset += stream.tell()
+            elif origin == os.SEEK_END:
+                offset += os.fstat(stream.fileno()).st_size
+            elif origin != os.SEEK_SET:
+                raise ValueError("Invalid asset seek origin")
+            if not 0 <= offset <= (1 << 63) - 1:
+                raise ValueError("Invalid asset file offset")
+            return stream.seek(offset)
+
+    def close(self, handle):
+        with self._stream(handle) as stream:
+            del self._files[handle]
+            stream.close()

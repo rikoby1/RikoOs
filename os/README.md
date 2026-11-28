@@ -8,6 +8,8 @@ Derlemeye ayrılmış bir Debian 13 amd64 ortamında depo kökünden bağımlıl
 
 İmaj üretiminden önce aynı Linux derleme ortamı Rust fixture'ını derler ve Win64/SysV, sentetik PE/TLS ve DirectStorage testlerini çalıştırır. Geçit testi başarısızsa live-build başlamaz. Fixture kitaplığı yalnızca derleme dizininde kalır.
 
+Windows'ta Debian WSL2 terminalinden depo köküne geçip `bash os/wsl-build.sh --check` ile yalnızca native ABI testlerini çalıştır. `bash os/wsl-build.sh --iso` aynı testleri imajdan önce çalıştırır ve gerektiğinde terminalde `sudo` ister. Betik kaynakları WSL'nin ext4 dosya sistemine kopyalar. ISO başarıyla üretilirse SHA-256 ile doğrulayıp günlük ve imajı Windows tarafından görülen `.build/linux/run-*/` dizinine kopyalar.
+
 Grafik menüsündeki doğrulama düğmesi imajla gelen Linux RikoGPU ikilisini çalıştırır ve gerçek piksel denetimini gösterir. Sistem menüsünde RikoProbe kullanıcının RAM tabanlı oturum dizinine hardware-report.json yazar.
 
 ## Depolama sınırı

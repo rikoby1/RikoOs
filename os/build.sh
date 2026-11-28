@@ -9,6 +9,7 @@ build=$(mktemp -d "$src/build-XXXXXXXX")
 (
     cd "$src/.."
     RIKO_NATIVE_BUILD_DIR="$build/native-check" python3 -m runtime.check_native_gateway -v
+    python3 -m unittest discover -s tests
 )
 cd "$build"
 cmake -S "$src/../graphics" -B native-gpu -DCMAKE_BUILD_TYPE=Release
@@ -30,7 +31,7 @@ install -m 644 native-gpu/scene.*.spv "$gpu/"
 install -d config/includes.chroot/opt/riko/probe
 install -m 644 "$src"/../probe/*.py config/includes.chroot/opt/riko/probe/
 install -d config/includes.chroot/opt/riko/runtime
-for module in saves stream pages xmem scarlett_storage pe_image guest import_inventory; do
+for module in saves stream pages xmem scarlett_storage asset_files file_calls pe_image guest native_exports import_inventory; do
     install -m 644 "$src/../runtime/$module.py" config/includes.chroot/opt/riko/runtime/
 done
 lb build

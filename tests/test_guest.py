@@ -47,4 +47,6 @@ class GuestTests(unittest.TestCase):
                    Import("d3d12_xs.dll", None, 1, 8), Import("unknown.dll", None, 1, 16))
         report = summarize(imports)
         self.assertEqual(report["synthetic_system_calls"], 1)
-        self.assertEqual(report["categories"]["unclassified"], {"imports": 1, "dlls": 1})
+        self.assertEqual(report["categories"]["unclassified"],
+                         {"imports": 1, "dlls": 1, "native_win32_candidates": 0})
+        self.assertEqual(report["categories"]["win32_core"]["native_win32_candidates"], 1)

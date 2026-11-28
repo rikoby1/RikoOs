@@ -11,6 +11,17 @@ EXECUTE = 4
 PAGE = mmap.PAGESIZE
 
 
+def check_code_targets(image, *targets):
+    """Reject callbacks and entry points outside file-backed executable sections."""
+    for rva in targets:
+        if not any(
+            section.flags & 0x20000000 and not section.flags & 0x80000000
+            and section.rva <= rva < section.rva + min(section.virtual_size, section.raw_size)
+            for section in image.sections
+        ):
+            raise ValueError(f"Invalid PE code target {rva:#x}")
+
+
 def page_permissions(image):
     """Plan final permissions. Fail if sections with different rights share a page."""
     pages = {}

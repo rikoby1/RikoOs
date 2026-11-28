@@ -14,7 +14,8 @@ import zlib
 from runtime.scarlett_storage import E_INVALIDDATA, E_PENDING, S_OK, StorageQueue
 from runtime.fixture_pe import make_fixture
 from runtime.guest import install_tls, patch_image, resolve_imports
-from runtime.native_image import EXECUTE, READ, WRITE, load_fixture, page_permissions
+from runtime.native_exports import win32_bindings
+from runtime.native_image import EXECUTE, READ, WRITE, check_code_targets, load_fixture, page_permissions
 from runtime.pe_image import map_image
 
 SOURCE = Path(__file__).with_name("native_gateway.rs")
@@ -39,7 +40,13 @@ class NativeGateway(unittest.TestCase):
         cls.library.riko_probe_sysv.restype = ctypes.c_uint64
         cls.library.riko_fixture_import.argtypes = []
         cls.library.riko_fixture_import.restype = ctypes.c_size_t
-        cls.library.riko_start_mapped_fixture.argtypes = [ctypes.c_size_t] * 3
+        cls.library.riko_win32_export.argtypes = [ctypes.c_uint32]
+        cls.library.riko_win32_export.restype = ctypes.c_size_t
+        cls.library.riko_probe_win32.argtypes = []
+        cls.library.riko_probe_win32.restype = ctypes.c_uint32
+        cls.library.riko_start_mapped_fixture.argtypes = [
+            ctypes.c_size_t, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t), ctypes.c_size_t,
+        ]
         cls.library.riko_start_mapped_fixture.restype = ctypes.c_uint32
 
     def run_fixture(self, corrupt=False):
@@ -104,6 +111,10 @@ class NativeGateway(unittest.TestCase):
     def test_explicit_win64_to_sysv_register_and_stack_arguments(self):
         self.assertEqual(self.library.riko_probe_sysv(), 0x7654321)
 
+    def test_win32_host_identity_counter_and_thread_local_error(self):
+        self.assertEqual(self.library.riko_probe_win32(), 1)
+        self.assertEqual(self.library.riko_win32_export(99), 0)
+
     def test_execute_mapped_pe_with_tls_and_bound_import(self):
         with tempfile.TemporaryDirectory() as directory:
             file = Path(directory) / "native-test.exe"
@@ -116,17 +127,23 @@ class NativeGateway(unittest.TestCase):
             bad = replace(image.sections[0], flags=image.sections[0].flags | 0x80000000)
             with self.assertRaisesRegex(ValueError, "Writable executable"):
                 tuple(page_permissions(replace(image, sections=(bad, image.sections[1]))))
-            exports = {("fixture.dll", "Hash"): self.library.riko_fixture_import()}
+            with self.assertRaisesRegex(ValueError, "Invalid PE code target"):
+                check_code_targets(image, 0x2000)
+            check_code_targets(image, image.entry, *image.tls.callbacks)
+            exports = win32_bindings(self.library.riko_win32_export)
+            exports["fixture.dll", "Hash"] = self.library.riko_fixture_import()
             bindings = resolve_imports(image.imports, exports)
             self.assertEqual(install_tls(mapped, image.tls, 9), b"seed\0\0")
 
             def prepare(base):
                 patch_image(mapped, image, base, bindings)
-                self.assertEqual(struct.unpack_from("<Q", mapped, 0x20f0)[0], base + 0x1000)
+                self.assertEqual(struct.unpack_from("<QQ", mapped, 0x20f0), (base + 0x1000, base + 0x1020))
 
+            array = (ctypes.c_size_t * len(image.tls.callbacks))(*image.tls.callbacks)
             with load_fixture(image, mapped, prepare) as base:
-                result = self.library.riko_start_mapped_fixture(base, image.entry, image.tls.callbacks[0])
-                self.assertEqual(result, 42 ^ 0x13572468)
+                result = self.library.riko_start_mapped_fixture(base, image.entry, array, len(array))
+                self.assertEqual(result, 45 ^ 0x13572468)
+                self.assertEqual(ctypes.c_uint32.from_address(base + 0x2008).value, os.getpid())
                 self.assertEqual(ctypes.c_uint32.from_address(base + 0x2020).value, 9)
             self.assertEqual(file.read_bytes(), source)
 

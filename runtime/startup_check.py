@@ -3,11 +3,13 @@ import argparse
 from collections import Counter
 import json
 from pathlib import Path
+import struct
 
+from .guest import install_tls, patch_image
 from .import_inventory import category
 from .native_exports import FIXTURE_ONLY_IMPORTS, KNOWN_NATIVE_IMPORTS
 from .native_image import check_code_targets, page_permissions
-from .pe_image import DEFAULT_IMAGE_LIMIT, read_image
+from .pe_image import DEFAULT_IMAGE_LIMIT, map_image, read_image
 
 
 def summarize_startup(image, *, details=False):
@@ -82,13 +84,56 @@ def summarize_startup(image, *, details=False):
     return report
 
 
+def stage_image(image, mapped):
+    """Check relocation and TLS initialization in a private, non-executable bytearray."""
+    check_code_targets(image, image.entry, *(image.tls.callbacks if image.tls else ()))
+    tuple(page_permissions(image))
+    import_slots = {item.iat_rva: bytes(mapped[item.iat_rva:item.iat_rva + 8])
+                    for item in (*image.imports, *image.delay_imports)}
+    # Force a relocation when supported without choosing a host executable address.
+    base = image.base
+    if image.relocations:
+        step = 0x10000000
+        base = base + step if base + step + image.size <= 1 << 64 else base - step
+    patch_image(mapped, image, base, ())
+    tls_bytes = callback_count = 0
+    if image.tls:
+        slot = 0  # Primary executable module.
+        tls = image.tls
+        template = install_tls(mapped, tls, slot)
+        tls_bytes = len(template)
+        if tls.callback_table_rva is not None:
+            expected = (*(base + callback for callback in tls.callbacks), 0)
+            actual = struct.unpack_from(f"<{len(expected)}Q", mapped, tls.callback_table_rva)
+            if actual != expected:
+                raise ValueError("Relocated PE TLS callback array does not match the image")
+            callback_count = len(tls.callbacks)
+    if any(mapped[rva:rva + 8] != original for rva, original in import_slots.items()):
+        raise ValueError("Relocation or TLS setup changed an unbound IAT slot")
+    return {"mode": "non_executable", "relocation_exercised": base != image.base,
+            "tls_template_bytes": tls_bytes, "tls_callback_addresses_checked": callback_count,
+            "unbound_iat_slots_preserved": len(import_slots)}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image", type=Path)
     parser.add_argument("--details", action="store_true", help="Include unresolved import names for local use")
+    parser.add_argument("--dependencies", action="store_true", help="Inspect adjacent AMD64 DLL exports")
+    parser.add_argument("--stage-image", action="store_true", help="Relocate a private non-executable copy")
     args = parser.parse_args()
     try:
-        report = summarize_startup(read_image(args.image), details=args.details)
+        if args.stage_image:
+            image, mapped = map_image(args.image)
+        else:
+            image = read_image(args.image)
+        report = summarize_startup(image, details=args.details)
+        if args.dependencies:
+            from .dependencies import dependency_report
+
+            report["dependency_plan"] = dependency_report(args.image, image)
+        if args.stage_image:
+            report["staged_image"] = stage_image(image, mapped)
     except (OSError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")
     print(json.dumps(report, indent=2))

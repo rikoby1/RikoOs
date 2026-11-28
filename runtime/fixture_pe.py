@@ -463,3 +463,57 @@ def _unwind_entry(emit, relative, call):
     lookup(0x100a, 0x2360, 0x2368)  # End address is exclusive.
     lookup(0x1044, 0x3000, 0x2370)  # Output cannot be in the read-only table.
     emit("31 c0 48 83 c4 28 c3")
+
+
+def make_export_library(*, forwarder=None):
+    data = bytearray(make_fixture())
+    flags, = struct.unpack_from("<H", data, 0x96)
+    struct.pack_into("<H", data, 0x96, flags | 0x2000)
+    struct.pack_into("<I", data, 0x98 + 16, 0)  # DLL without DllMain.
+    struct.pack_into("<II", data, 0x98 + 112, 0x2180, 0x80)
+    struct.pack_into("<II", data, 0x98 + 120, 0, 0)
+    # One named export, one ordinal-only export, and a hole.
+    data[0x580:0x600] = bytes(0x80)
+    struct.pack_into("<IIHHIIIIIII", data, 0x580, 0, 0, 0, 0, 0x21c0,
+                     17, 3, 1, 0x21a8, 0x21b4, 0x21b8)
+    struct.pack_into("<4IH", data, 0x5a8, 0x21d8 if forwarder else 0x1060,
+                     0, 0x1060, 0x21d0, 0)
+    data[0x5c0:0x5cc] = b"fixture.dll\0"
+    data[0x5d0:0x5d5] = b"Hash\0"
+    if forwarder:
+        encoded = forwarder.encode("ascii") + b"\0"
+        if len(encoded) > 0x28:
+            raise ValueError("Fixture forwarder is too long")
+        data[0x5d8:0x5d8 + len(encoded)] = encoded
+    data[0x260:0x266] = bytes.fromhex("b8 11 47 00 00 c3")
+    return bytes(data)
+
+
+def make_module_lookup_fixture(imports):
+    wide = b"F\0i\0x\0T\0u\0r\0E\0\0\0"
+    names = wide.ljust(0x20, b"\0") + b"Hash\0Absent\0"
+    return _make_extended_fixture(imports, names, _module_entry)
+
+
+def _module_entry(emit, relative, call):
+    emit("48 83 ec 28 31 c9")
+    call("GetModuleHandleA")
+    relative("48 89 05", 0x2340)
+    relative("48 8d 0d", 0x3000)
+    call("GetModuleHandleW")
+    relative("48 89 05", 0x2348)
+
+    relative("48 8b 0d", 0x2348)
+    relative("48 8d 15", 0x3020)
+    call("GetProcAddress")
+    relative("48 89 05", 0x2350)
+    relative("48 8b 0d", 0x2348)
+    emit("ba 13 00 00 00")
+    call("GetProcAddress")
+    relative("48 89 05", 0x2358)
+    relative("48 8b 0d", 0x2348)
+    relative("48 8d 15", 0x3025)
+    call("GetProcAddress")
+    relative("48 89 05", 0x2360)
+    relative("48 8b 05", 0x2350)
+    emit("48 85 c0 75 05 48 83 c4 28 c3 ff d0 48 83 c4 28 c3")

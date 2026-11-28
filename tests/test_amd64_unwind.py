@@ -3,7 +3,7 @@ import struct
 import sys
 import unittest
 
-from runtime.amd64_unwind import decode_unwind_info, unwind_prologue_or_body
+from runtime.amd64_unwind import decode_unwind_info, unwind_epilogue, unwind_prologue_or_body
 
 
 PUSH_AND_ALLOC = bytes((1, 5, 2, 0, 5, 0x42, 1, 0x30))
@@ -69,11 +69,12 @@ class UnwindTests(unittest.TestCase):
         storage = ctypes.create_string_buffer(1248)
         aligned = (ctypes.addressof(storage) + 15) & ~15
         context = (ctypes.c_uint8 * 1232).from_address(aligned)
-        for pc, rsp_delta in ((0, 48), (1, 40), (6, 0)):
+        for pc, rsp_delta in ((0, 48), (1, 40), (6, 0), (8, 0), (12, 40), (13, 48)):
             with self.subTest(pc=pc):
                 rsp = stack_base + rsp_delta
                 struct.pack_into("<I", context, 48, 0x0010000b)  # AMD64 control and integer context.
-                struct.pack_into("<QQ", context, 144, 0, rsp)  # RBX, RSP.
+                rbx = SAVED_RBX if pc == 13 else 0
+                struct.pack_into("<QQ", context, 144, rbx, rsp)  # RBX, RSP.
                 struct.pack_into("<Q", context, 248, base + 0x20 + pc)
                 handler_data, establisher = ctypes.c_void_p(), ctypes.c_uint64()
                 handler = api(0, base, base + 0x20 + pc, ctypes.byref(entry), aligned,
@@ -81,8 +82,20 @@ class UnwindTests(unittest.TestCase):
                 self.assertIsNone(handler)
                 oracle_rbx, oracle_rsp = struct.unpack_from("<QQ", context, 144)
                 oracle_rip, = struct.unpack_from("<Q", context, 248)
-                result = unwind_prologue_or_body(decode_unwind_info(PUSH_AND_ALLOC), pc_offset=pc,
-                                                 rsp=rsp, registers={3: 0}, stack_base=stack_base,
-                                                 stack=stack.raw)
+                values = dict(rsp=rsp, registers={3: rbx}, stack_base=stack_base, stack=stack.raw)
+                if pc < 8:
+                    result = unwind_prologue_or_body(decode_unwind_info(PUSH_AND_ALLOC), pc_offset=pc, **values)
+                else:
+                    result = unwind_epilogue(instructions[pc:], **values)
                 self.assertEqual((result.rip, result.rsp, result.registers[3]),
                                  (oracle_rip, oracle_rsp, oracle_rbx))
+
+
+    def test_epilogue_extended_pop_and_malformed_sequences(self):
+        stack = struct.pack("<QQ", SAVED_RBX, RETURN)
+        options = dict(rsp=0x1000, registers={}, stack_base=0x1000, stack=stack)
+        result = unwind_epilogue(bytes.fromhex("41 5f c3"), **options)
+        self.assertEqual((result.rip, result.rsp, result.registers), (RETURN, 0x1010, {15: SAVED_RBX}))
+        for code in ("48 83 c4", "48 83 c4 f8 c3", "58 c3", "41", "90 c3", "53"):
+            with self.subTest(code=code), self.assertRaises(ValueError):
+                unwind_epilogue(bytes.fromhex(code), **options)

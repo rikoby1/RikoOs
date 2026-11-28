@@ -4,6 +4,7 @@
 mod native_crt;
 mod native_files;
 mod native_host;
+mod native_modules;
 mod native_static_tls;
 mod native_storage;
 mod native_thread;
@@ -159,6 +160,7 @@ pub extern "C" fn riko_win32_export(id: u32) -> usize {
         26..=27 => native_xmem::address(id),
         30..=36 => native_crt::address(id),
         37 => native_unwind::address(),
+        38..=40 => native_modules::address(id),
         _ => native_thread::address(id),
     }
 }

@@ -32,6 +32,12 @@ class Import:
 
 
 @dataclass(frozen=True)
+class Export:
+    rva: int | None
+    forwarder: str | None = None
+
+
+@dataclass(frozen=True)
 class Tls:
     template_rva: int | None
     template_size: int
@@ -39,6 +45,7 @@ class Tls:
     index_rva: int
     callbacks: tuple[int, ...]
     alignment: int = 16
+    callback_table_rva: int | None = None
 
 
 @dataclass(frozen=True)
@@ -63,6 +70,7 @@ class Image:
     unwind_entries: int = 0
     load_config: LoadConfig | None = None
     unwind_rva: int = 0
+    exports: dict[str | int, Export] | None = None
 
 
 def _section_range(sections, rva, size, backed=False):
@@ -78,6 +86,51 @@ def _section_range(sections, rva, size, backed=False):
 def _backing(sections, rva, size):
     section, delta, available = _section_range(sections, rva, size, backed=True)
     return section.raw_offset + delta, available
+
+
+def _read_exports(read, sections, rva, size):
+    if not rva and not size:
+        return {}
+    if not rva or size < 40:
+        raise ValueError("Invalid PE export directory")
+    offset, _ = _backing(sections, rva, size)
+    fields = struct.unpack("<IIHHIIIIIII", read(offset, 40))
+    base, addresses, names, eat, name_table, ordinal_table = fields[5:]
+    if max(addresses, names) > MAX_IMPORTS or (addresses and base + addresses - 1 > 0xffffffff):
+        raise ValueError("PE export count or ordinal range is unsupported")
+
+    def table(address, count, layout):
+        if not count:
+            return ()
+        entry = struct.Struct(layout)
+        offset, _ = _backing(sections, address, count * entry.size)
+        return tuple(value for (value,) in entry.iter_unpack(read(offset, count * entry.size)))
+
+    def text(address, limit=4096):
+        offset, available = _backing(sections, address, 1)
+        value, terminator, _ = read(offset, min(limit, available, 4096)).partition(b"\0")
+        if not terminator or not value or not value.isascii() or any(not 32 < ch < 127 for ch in value):
+            raise ValueError("Invalid PE export string")
+        return value.decode("ascii")
+
+    exports = {}
+    for index, target in enumerate(table(eat, addresses, "<I")):
+        if not target:
+            continue
+        if rva <= target < rva + size:
+            exports[base + index] = Export(None, text(target, rva + size - target))
+        else:
+            _section_range(sections, target, 1)
+            exports[base + index] = Export(target)
+    for name, index in zip(table(name_table, names, "<I"), table(ordinal_table, names, "<H")):
+        target = exports.get(base + index)
+        if target is None:
+            raise ValueError("PE named export points to an absent ordinal")
+        name = text(name)
+        if name in exports:
+            raise ValueError("Duplicate PE export name")
+        exports[name] = target
+    return exports
 
 
 def _read_imports(read, sections, directory_rva, directory_size, *, delay=False):
@@ -210,7 +263,8 @@ def _read_tls(read, sections, base, rva, size):
             callback_rvas.append(callback)
         else:
             raise ValueError("Missing PE TLS callback terminator")
-    return Tls(start - base if start else None, template_size, zero_fill, index_rva, tuple(callback_rvas), alignment)
+    return Tls(start - base if start else None, template_size, zero_fill, index_rva,
+               tuple(callback_rvas), alignment, callbacks - base if callbacks else None)
 
 
 def _read_load_config(read, sections, base, rva, size):
@@ -249,6 +303,11 @@ def read_image(path: Path) -> Image:
     return _inspect_image(path, None)
 
 
+def read_library(path: Path) -> Image:
+    """Inspect a DLL and its exports without mapping or initializing it."""
+    return _inspect_image(path, None, library=True)
+
+
 def map_image(path: Path, max_image_size=DEFAULT_IMAGE_LIMIT) -> tuple[Image, bytearray]:
     """Read and map the PE through a single file handle into a non-executable buffer."""
     if type(max_image_size) is not int or max_image_size <= 0:
@@ -256,7 +315,14 @@ def map_image(path: Path, max_image_size=DEFAULT_IMAGE_LIMIT) -> tuple[Image, by
     return _inspect_image(path, max_image_size)
 
 
-def _inspect_image(path, max_image_size):
+def map_library(path: Path, max_image_size=DEFAULT_IMAGE_LIMIT) -> tuple[Image, bytearray]:
+    """Map an AMD64 DLL as data, preserving the inspected exports from the same handle."""
+    if type(max_image_size) is not int or max_image_size <= 0:
+        raise ValueError("Expected a positive PE image limit")
+    return _inspect_image(path, max_image_size, library=True)
+
+
+def _inspect_image(path, max_image_size, *, library=False):
     with path.open("rb") as f:
         file_size = os.fstat(f.fileno()).st_size
 
@@ -277,7 +343,7 @@ def _inspect_image(path, max_image_size):
             "<4sHHIIIHH", read(pe, 24))
         if signature != b"PE\0\0" or machine != 0x8664:
             raise ValueError("Expected AMD64 PE signature")
-        if not 1 <= count <= 96 or not 112 <= optional_size <= 4096 or flags & 0x2000 or not flags & 2:
+        if not 1 <= count <= 96 or not 112 <= optional_size <= 4096 or bool(flags & 0x2000) != library or not flags & 2:
             raise ValueError("Unsupported PE section count, header size or image flags")
 
         optional = read(pe + 24, optional_size)
@@ -319,7 +385,7 @@ def _inspect_image(path, max_image_size):
                 if section.rva < previous_end:
                     raise ValueError("Overlapping PE virtual sections")
                 previous_end = section.rva + section.virtual_size
-        if not any(s.flags & 0x20000000 and s.rva <= entry < s.rva + min(s.virtual_size, s.raw_size)
+        if (entry or not library) and not any(s.flags & 0x20000000 and s.rva <= entry < s.rva + min(s.virtual_size, s.raw_size)
                    for s in sections):
             raise ValueError("PE entry must be in a file-backed executable section")
         imports = _read_imports(read, sections, *directory(1))
@@ -329,8 +395,9 @@ def _inspect_image(path, max_image_size):
         unwind_rva, unwind_size = directory(3)
         unwind_entries = _unwind_count(sections, unwind_rva, unwind_size)
         load_config = _read_load_config(read, sections, base, *directory(10))
+        exports = _read_exports(read, sections, *directory(0))
         image = Image(base, image_size, entry, tuple(sections), imports, delay, relocations, tls,
-                      header_size, unwind_entries, load_config, unwind_rva)
+                      header_size, unwind_entries, load_config, unwind_rva, exports)
         if max_image_size is None:
             return image
 

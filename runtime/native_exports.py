@@ -75,14 +75,18 @@ CRT_SYMBOLS = (
 UNWIND_LOOKUP = ("api-ms-win-core-rtlsupport-l1-1-0.dll", "RtlLookupFunctionEntry")
 
 
+MODULE_SYMBOLS = tuple(("api-ms-win-core-libraryloader-l1-2-0.dll", name)
+                       for name in ("GetModuleHandleA", "GetModuleHandleW", "GetProcAddress"))
+
+
 KNOWN_NATIVE_IMPORTS = frozenset(
     WIN32_SYMBOLS + FILE_SYMBOLS + THREAD_SYMBOLS + TIME_SYMBOLS + XMEM_SYMBOLS
-    + VMEM_SYMBOLS + PHYSICAL_SYMBOLS + CRT_SYMBOLS + (VMEM_QUERY_SYMBOL, CURRENT_PROCESS_SYMBOL, UNWIND_LOOKUP)
+    + VMEM_SYMBOLS + PHYSICAL_SYMBOLS + CRT_SYMBOLS + MODULE_SYMBOLS + (VMEM_QUERY_SYMBOL, CURRENT_PROCESS_SYMBOL, UNWIND_LOOKUP)
 )
 FIXTURE_ONLY_IMPORTS = frozenset({("xcrdapi.dll", "DStorageGetFactory")})
 
 
-def win32_bindings(lookup, *, files=False, thread=False, xmem=False, vmem=False, crt=False, unwind=False):
+def win32_bindings(lookup, *, files=False, thread=False, xmem=False, vmem=False, crt=False, unwind=False, modules=False):
     """Convert the native export IDs into named IAT targets."""
     bindings = {}
     groups = [(1, WIN32_SYMBOLS), (19, TIME_SYMBOLS), (29, (CURRENT_PROCESS_SYMBOL,))]
@@ -98,6 +102,8 @@ def win32_bindings(lookup, *, files=False, thread=False, xmem=False, vmem=False,
         groups.append((30, CRT_SYMBOLS))
     if unwind:
         groups.append((37, (UNWIND_LOOKUP,)))
+    if modules:
+        groups.append((38, MODULE_SYMBOLS))
     for start, symbols in groups:
         for index, key in enumerate(symbols, start):
             address = lookup(index)

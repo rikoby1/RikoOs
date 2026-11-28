@@ -14,7 +14,7 @@ BITWISE_SOP2 = {
     0x90000000: "{lhs} >> ({rhs} & 31u)",  # S_LSHR_B32
     0x91000000: "uint(int({lhs}) >> ({rhs} & 31u))",  # S_ASHR_I32
 }
-SCALAR_SOP2 = {*BITWISE_SOP2, 0x80000000, 0x80800000, 0x82000000, 0x82800000, 0x85000000, 0x93800000, 0x94000000}
+SCALAR_SOP2 = {*BITWISE_SOP2, 0x80000000, 0x80800000, 0x82000000, 0x82800000, 0x85000000, 0x92000000, 0x93800000, 0x94000000}
 
 COMPARE_SOPC = ("==", "!=", ">", ">=", "<", "<=")
 
@@ -97,16 +97,20 @@ def lower(code, *, output="s0", input_sgprs=()):
 
         if word & 0xff800000 == 0xbf000000:  # SOPC comparisons
             opcode = (word >> 16) & 127
-            if opcode >= 2 * len(COMPARE_SOPC):
+            if opcode > 13:
                 raise UnsupportedInstruction(f"Unsupported SOPC opcode {opcode:#x} at dword {index}")
             lhs, rhs = word & 255, (word >> 8) & 255
             lhs_text = source(lhs)
             rhs_text = lhs_text if lhs == rhs == 255 else source(rhs)
-            if 2 <= opcode < 6:
-                lhs_text, rhs_text = f"int({lhs_text})", f"int({rhs_text})"
-            operation = COMPARE_SOPC[opcode % len(COMPARE_SOPC)]
+            if opcode in (12, 13):  # S_BITCMP0_B32 / S_BITCMP1_B32
+                condition = f"(({lhs_text} >> ({rhs_text} & 31u)) & 1u) == {opcode - 12}u"
+            else:
+                if 2 <= opcode < 6:
+                    lhs_text, rhs_text = f"int({lhs_text})", f"int({rhs_text})"
+                operation = COMPARE_SOPC[opcode % len(COMPARE_SOPC)]
+                condition = f"{lhs_text} {operation} {rhs_text}"
             decl = "" if carry_written else "uint "
-            statements.append(f"{decl}scc = uint({lhs_text} {operation} {rhs_text});")
+            statements.append(f"{decl}scc = uint({condition});")
             carry_written = True
             continue
 
@@ -156,6 +160,11 @@ def lower(code, *, output="s0", input_sgprs=()):
             lhs, rhs = word & 255, (word >> 8) & 255
             lhs_text = source(lhs)
             rhs_text = lhs_text if lhs == rhs == 255 else source(rhs)
+            if scalar_op == 0x92000000:  # S_BFM_B32 preserves SCC.
+                mask = f"((1u << ({lhs_text} & 31u)) - 1u) << ({rhs_text} & 31u)"
+                statements.append(f"{declaration}s{destination} = {mask};")
+                initialized.add(destination)
+                continue
             if scalar_op == 0x85000000:  # S_CSELECT_B32 preserves SCC
                 if not carry_written:
                     raise UnsupportedInstruction(f"Uninitialized SCC at dword {index}")

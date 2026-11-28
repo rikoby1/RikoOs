@@ -85,15 +85,8 @@ def decode_unwind_info(data):
     return Recipe(frame_register, frame_offset, tuple(operations))
 
 
-def unwind_prologue_or_body(recipe, *, pc_offset, rsp, registers, stack_base, stack):
-    """Apply completed prologue operations and restore the caller PC from owned bytes.
-
-    pc_offset must identify a prologue or body instruction. Epilogue decoding,
-    machine frames, language handlers, and Windows exception delivery are separate.
-    """
-    if not 0 <= pc_offset <= 0xffffffff or not 0 <= stack_base <= MAX_ADDRESS:
-        raise ValueError("Invalid AMD64 unwind input")
-    if not stack_base <= rsp <= MAX_ADDRESS or stack_base + len(stack) > MAX_ADDRESS + 1:
+def _stack_reader(stack_base, stack, rsp):
+    if not 0 <= stack_base <= rsp <= MAX_ADDRESS or stack_base + len(stack) > MAX_ADDRESS + 1:
         raise ValueError("Invalid AMD64 stack span")
 
     def read_word(address):
@@ -101,6 +94,64 @@ def unwind_prologue_or_body(recipe, *, pc_offset, rsp, registers, stack_base, st
         if not 0 <= offset <= len(stack) - 8:
             raise ValueError("Unwind address is outside the stack snapshot")
         return unpack_from("<Q", stack, offset)[0]
+
+    return read_word
+
+
+def _restore_return(read_word, rsp, registers):
+    rip = read_word(rsp)
+    if rsp > MAX_ADDRESS - 8:
+        raise ValueError("Caller stack pointer overflows AMD64")
+    return Caller(rip, rsp + 8, registers)
+
+
+def unwind_epilogue(code, *, rsp, registers, stack_base, stack):
+    """Advance from a known AMD64 epilogue instruction through ADD, POP and RET.
+
+    The caller passes only bytes in the current function. Frame-pointer LEA
+    and tail-jump forms are rejected until their operands are modeled.
+    """
+    read_word = _stack_reader(stack_base, stack, rsp)
+    index = 0
+    if code[:3] in (b"\x48\x83\xc4", b"\x48\x81\xc4"):
+        length = 1 if code[1] == 0x83 else 4
+        index = 3 + length
+        if len(code) < index:
+            raise ValueError("Truncated AMD64 epilogue stack adjustment")
+        adjustment = int.from_bytes(code[3:index], "little", signed=True)
+        if adjustment < 0 or adjustment % 8:
+            raise ValueError("Invalid AMD64 epilogue stack adjustment")
+        rsp += adjustment
+
+    restored = dict(registers)
+    for _ in range(len(NONVOLATILE) + 1):
+        if index >= len(code):
+            break
+        opcode = code[index]
+        index += 1
+        if opcode == 0xc3:
+            return _restore_return(read_word, rsp, restored)
+        extended = opcode == 0x41
+        if extended and index < len(code):
+            opcode = code[index]
+            index += 1
+        register = opcode - 0x58 + (8 if extended else 0)
+        if not 0x58 <= opcode <= 0x5f or register not in NONVOLATILE:
+            break
+        restored[register] = read_word(rsp)
+        rsp += 8
+    raise ValueError("Unsupported or truncated AMD64 epilogue")
+
+
+def unwind_prologue_or_body(recipe, *, pc_offset, rsp, registers, stack_base, stack):
+    """Apply completed prologue operations and restore the caller PC from owned bytes.
+
+    pc_offset must identify a prologue or body instruction. Epilogue decoding,
+    machine frames, language handlers, and Windows exception delivery are separate.
+    """
+    if not 0 <= pc_offset <= 0xffffffff:
+        raise ValueError("Invalid AMD64 unwind input")
+    read_word = _stack_reader(stack_base, stack, rsp)
 
     restored = dict(registers)
     active = tuple(op for op in recipe.operations if op.offset <= pc_offset)
@@ -119,7 +170,4 @@ def unwind_prologue_or_body(recipe, *, pc_offset, rsp, registers, stack_base, st
             rsp = frame
         elif op.kind in (4, 5):
             restored[op.register] = read_word(frame + op.size)
-    rip = read_word(rsp)
-    if rsp > MAX_ADDRESS - 8:
-        raise ValueError("Caller stack pointer overflows AMD64")
-    return Caller(rip, rsp + 8, restored)
+    return _restore_return(read_word, rsp, restored)

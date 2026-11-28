@@ -24,8 +24,9 @@ def compile_probe(folder, addend, texture_element=1, *, reverse_branch=False):
         0x80868200, 0x85008000, 0x8f008100, 0x90008100, 0x87008300,
         # Propagate carry and borrow between the low and high words.
         0x800682c1, 0x82068000, 0x80878180, 0x82808006,
-        # If the host SGPR equals 2, branch over the alternate output.
-        0xbf068202, 0xbf840001 if reverse_branch else 0xbf850001, 0xbe800380,
+        0x92068082, 0x87000600,  # Mask s0 to the low two bits.
+        # The default host SGPR has bit 1 set. Branch over the alternate output.
+        0xbf0d8102, 0xbf840001 if reverse_branch else 0xbf850001, 0xbe800380,
         0x7e020200, 0x34000281, 0x36000083, 0xbf810000,
     )
     isa = struct.pack(f"<{len(words)}I", *words)

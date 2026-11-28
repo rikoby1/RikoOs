@@ -20,15 +20,16 @@ from runtime.pages import PAGE_SIZE, PageMemory
 from runtime.xmem import PhysicalCalls
 from runtime.asset_files import AssetFiles
 from runtime.file_calls import ERROR_INVALID_HANDLE, ERROR_NOT_SUPPORTED, INVALID_HANDLE, FileCalls
-from runtime.fixture_pe import (STORAGE_FACTORY_IMPORT, make_crt_fixture, make_file_fixture, make_fixture,
-                                make_static_tls_fixture, make_storage_fixture, make_thread_fixture,
+from runtime.fixture_pe import (STORAGE_FACTORY_IMPORT, make_crt_fixture, make_export_library, make_file_fixture, make_fixture,
+                                make_module_lookup_fixture, make_static_tls_fixture, make_storage_fixture, make_thread_fixture,
                                 make_unwind_fixture, make_virtual_memory_fixture)
 from runtime.guest import install_tls, patch_image, resolve_imports
-from runtime.native_exports import (CRT_SYMBOLS, CURRENT_PROCESS_SYMBOL, FILE_SYMBOLS, PHYSICAL_SYMBOLS,
+from runtime.native_exports import (CRT_SYMBOLS, CURRENT_PROCESS_SYMBOL, FILE_SYMBOLS, MODULE_SYMBOLS, PHYSICAL_SYMBOLS,
                                     THREAD_SYMBOLS, TIME_SYMBOLS, UNWIND_LOOKUP, VMEM_QUERY_SYMBOL, VMEM_SYMBOLS,
                                     WIN32_SYMBOLS, XMEM_SYMBOLS, win32_bindings)
 from runtime.native_image import EXECUTE, READ, WRITE, check_code_targets, load_fixture, page_permissions
-from runtime.pe_image import map_image
+from runtime.module_calls import LoadedModule, ModuleCalls
+from runtime.pe_image import map_image, map_library
 
 SOURCE = Path(__file__).with_name("native_gateway.rs")
 BUILD = Path(os.environ.get("RIKO_NATIVE_BUILD_DIR", SOURCE.parent.parent / "build")).resolve()
@@ -544,6 +545,79 @@ class NativeGateway(unittest.TestCase):
                     else:
                         self.assertEqual(rc, S_OK)
                         self.assertEqual(data, (base, base + 0x3000, base, base + 0x300c, 0, 0, 0))
+
+    def test_mapped_exe_calls_an_adjacent_mapped_dll_export(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            library = root / "fixture.dll"
+            executable = root / "main.exe"
+            library.write_bytes(make_export_library())
+            executable.write_bytes(make_fixture())
+            module, dll_bytes = map_library(library)
+            image, exe_bytes = map_image(executable)
+            function = module.exports["Hash"]
+            check_code_targets(module, function.rva)
+            check_code_targets(image, image.entry, *image.tls.callbacks)
+            callbacks = (ctypes.c_size_t * len(image.tls.callbacks))(*image.tls.callbacks)
+            with load_fixture(module, dll_bytes, lambda base: patch_image(dll_bytes, module, base, ())) as dll_base:
+                exports = win32_bindings(self.library.riko_win32_export)
+                exports["fixture.dll", "Hash"] = dll_base + function.rva
+                bindings = resolve_imports(image.imports, exports)
+                with load_fixture(image, exe_bytes, lambda base: patch_image(exe_bytes, image, base, bindings)) as exe_base:
+                    self.assertNotEqual(dll_base, exe_base)
+                    rc = self.library.riko_start_mapped_fixture(
+                        exe_base, image.entry, callbacks, len(callbacks), FILE_HOST(), 0x2000, 0x200,
+                    )
+                    self.assertEqual(rc, 0x4711)
+                    self.assertEqual(ctypes.c_uint32.from_address(exe_base + 0x2000).value, 45)
+
+    def test_mapped_dll_exports_are_callable_by_module_handle_and_ordinal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            library, executable = root / "fixture.dll", root / "main.exe"
+            library.write_bytes(make_export_library())
+            executable.write_bytes(make_module_lookup_fixture(MODULE_SYMBOLS))
+            module, dll_bytes = map_library(library)
+            image, exe_bytes = map_image(executable)
+            check_code_targets(module, module.exports["Hash"].rva)
+            check_code_targets(image, image.entry)
+            exports = win32_bindings(self.library.riko_win32_export, modules=True)
+            bindings = resolve_imports(image.imports, exports)
+            callbacks = (ctypes.c_size_t * 0)()
+            with load_fixture(module, dll_bytes, lambda base: patch_image(dll_bytes, module, base, ())) as dll_base:
+                with load_fixture(image, exe_bytes, lambda base: patch_image(exe_bytes, image, base, bindings)) as exe_base:
+                    readonly = (ctypes.c_ubyte * 0x200).from_address(exe_base + 0x3000)
+                    guest_errors, errors = [], []
+                    backend = ModuleCalls(LoadedModule("main.exe", exe_base, image),
+                                          (LoadedModule("fixture.dll", dll_base, module),),
+                                          ((exe_base + 0x3000, readonly),), guest_errors.append)
+
+                    @FILE_HOST
+                    def dispatch(operation, params, count, error_out):
+                        try:
+                            guest_errors.clear()
+                            args = params[:count]
+                            if operation == 40:
+                                result = backend.proc_address(*args)
+                            else:
+                                result = backend.module_handle(*args, wide=operation == 39)
+                            if guest_errors:
+                                error_out[0] = guest_errors[-1]
+                            return result
+                        except Exception as exc:
+                            errors.append(exc)
+                            return 0
+
+                    rc = self.library.riko_start_mapped_fixture(
+                        exe_base, image.entry, callbacks, 0, dispatch, 0x2000, 0x800,
+                    )
+                    if errors:
+                        raise errors[0]
+                    self.assertEqual(rc, 0x4711)
+                    target = dll_base + 0x1060
+                    values = struct.unpack("<5Q", ctypes.string_at(exe_base + 0x2340, 40))
+                    self.assertEqual(values, (exe_base, dll_base, target, target, 0))
+                    self.assertEqual(guest_errors, [127])
 
     def test_native_pe_file_calls_use_mapped_guest_buffers(self):
         with tempfile.TemporaryDirectory() as directory:

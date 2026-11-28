@@ -125,12 +125,12 @@ class ScarlettStorageTests(unittest.TestCase):
         self.queue = StorageQueue({0x2000: self.file}, {}, pages=pages)
         return pages
 
-    def test_binds_page_list_at_submit_and_scatters(self):
+    def test_binds_page_list_at_enqueue_and_scatters(self):
         pages = self.page_queue()
+        pages.map_list(0x1000, [7, 99])
         self.queue.enqueue_request(record(4, len(self.compressed), flags=PAGE_DESTINATION | 1,
                                           page_offset=PAGE_SIZE - 2))
         marker = self.queue.enqueue_status()
-        pages.map_list(0x1000, [7, 99])
         self.queue.submit()
         self.assertEqual(marker.hresult, S_OK)
         self.assertTrue(pages.read_page(7).endswith(b"!12"))
@@ -168,3 +168,31 @@ class ScarlettStorageTests(unittest.TestCase):
         self.assertEqual(marker.hresult, E_INVALIDARG)
         self.assertEqual(pages.read_page(7), b"!" * PAGE_SIZE)
         self.assertEqual(pages.read_page(99), b"+" * PAGE_SIZE)
+
+
+    def test_late_page_list_cannot_retarget_an_enqueued_request(self):
+        pages = self.page_queue()
+        self.queue.enqueue_request(record(0, 4, flags=PAGE_DESTINATION))
+        marker = self.queue.enqueue_status()
+        pages.map_list(0x1000, [7])
+        self.queue.submit()
+        self.assertEqual(marker.hresult, E_INVALIDARG)
+        self.assertEqual(pages.read_page(7), b"!" * PAGE_SIZE)
+
+    def test_replaced_source_or_flat_target_cannot_receive_queued_io(self):
+        alternate = self.file.parent / "replacement"
+        alternate.write_bytes(b"abcd")
+        self.queue.enqueue_request(record(0, 4))
+        marker = self.queue.enqueue_status()
+        self.queue.sources[0x2000] = alternate
+        self.queue.submit()
+        self.assertEqual(marker.hresult, E_INVALIDARG)
+        self.assertEqual(self.buf, b"!" * 16)
+
+        self.queue.enqueue_request(record(0, 4))
+        marker = self.queue.enqueue_status()
+        replacement = bytearray(b"?" * 16)
+        self.queue.buffers[0x1000] = replacement
+        self.queue.submit()
+        self.assertEqual(marker.hresult, E_INVALIDARG)
+        self.assertEqual((self.buf, replacement), (b"!" * 16, b"?" * 16))

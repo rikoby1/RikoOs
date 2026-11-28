@@ -114,3 +114,16 @@ class ScalarTests(unittest.TestCase):
         for word in (0x82008181, 0x82808181):
             with self.assertRaisesRegex(UnsupportedInstruction, "Uninitialized SCC"):
                 lower(encode(word, 0xbf810000))
+
+
+    def test_scalar_bitfield_mask_leaves_scc_and_bit_tests_mask_indices(self):
+        shader = lower(encode(0xbf0c8102, 0x9200a182, 0xbe8103fd,
+                              0xbf0da102, 0xbf810000), input_sgprs=(2,))
+        self.assertEqual(shader, [
+            "uint s2 = rdna_input.sgpr[0];",
+            "uint scc = uint(((s2 >> (1u & 31u)) & 1u) == 0u);",
+            "uint s0 = ((1u << (2u & 31u)) - 1u) << (33u & 31u);",
+            "uint s1 = scc;", "scc = uint(((s2 >> (33u & 31u)) & 1u) == 1u);",
+        ])
+        with self.assertRaisesRegex(UnsupportedInstruction, "uninitialized scalar source"):
+            lower(encode(0x92008080, 0xbe8103fd, 0xbf810000))

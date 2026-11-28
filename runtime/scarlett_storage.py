@@ -1,5 +1,6 @@
 """Host side of the Scarlett x64 flat-buffer storage request contract."""
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from struct import Struct
@@ -25,6 +26,17 @@ class Completion:
     detail: str = ""
 
 
+@dataclass(frozen=True)
+class PreparedRead:
+    source_handle: int
+    source: Path | ReadAtSource
+    offset: int
+    size: int
+    decoded_size: int
+    codec: str
+    write: Callable[[bytes], None]
+
+
 class StorageQueue:
     """Serialized submit backend. The loader supplies opaque source and buffer bindings."""
 
@@ -43,7 +55,7 @@ class StorageQueue:
         self._check_capacity()
         if len(record) != REQUEST.size:
             raise ValueError("Scarlett storage request must be 0x48 bytes")
-        self.commands.append(REQUEST.unpack(record))
+        self.commands.append(self._prepare(REQUEST.unpack(record)))
 
     def enqueue_status(self):
         self._check_capacity()
@@ -62,17 +74,18 @@ class StorageQueue:
                 command.hresult, command.detail = self.first_error or (S_OK, "")
                 self.first_error = None
             else:
-                result = self._read(command)
+                result = self._read(command) if isinstance(command, PreparedRead) else command
                 if result[0] != S_OK and self.first_error is None:
                     self.first_error = result
 
-    def _read(self, request):
+    def _prepare(self, request):
         options, destination, page_offset, capacity, source, offset, size, intermediate, _, _ = request
         to_pages = bool(options & PAGE_DESTINATION)
         compressed = bool(options & ZLIB)
         if options & ~(ZLIB | PAGE_DESTINATION) or (page_offset and not to_pages) or intermediate:
             return E_NOTIMPL, "Unsupported storage flags or transforms"
-        if not source or not destination or source not in self.sources:
+        bound_source = self.sources.get(source)
+        if not source or not destination or bound_source is None:
             return E_INVALIDARG, "Unbound storage source or destination"
         if capacity > MAX_REQUEST or size > MAX_REQUEST:
             return E_INVALIDARG, "Storage request exceeds the host limit"
@@ -89,19 +102,34 @@ class StorageQueue:
                 return E_INVALIDARG, str(exc)
         else:
             target = self.buffers.get(destination)
-            if target is None or capacity > len(target):
-                return E_INVALIDARG, "Unbound or undersized storage destination"
+            if target is None:
+                return E_INVALIDARG, "Unbound storage destination"
+            try:
+                view = memoryview(target).cast("B")
+            except TypeError as exc:
+                return E_INVALIDARG, str(exc)
+            if view.readonly or capacity > len(view):
+                return E_INVALIDARG, "Read-only or undersized storage destination"
 
             def write(data):
-                target[:len(data)] = data
+                if self.buffers.get(destination) is not target:
+                    raise ValueError("Flat storage destination changed before completion")
+                view[:len(data)] = data
 
+        return PreparedRead(source, bound_source, offset, size, decoded_size,
+                            "zlib" if compressed else "raw", write)
+
+    def _read(self, request):
+        if self.sources.get(request.source_handle) is not request.source:
+            return E_INVALIDARG, "Storage source changed before submit"
         try:
-            decoded = read_request(self.sources[source], offset, size, decoded_size,
-                                   "zlib" if compressed else "raw")
+            decoded = read_request(request.source, request.offset, request.size, request.decoded_size, request.codec)
         except StreamError as exc:
             return E_INVALIDDATA, str(exc)
         try:
-            write(decoded)
+            if self.sources.get(request.source_handle) is not request.source:
+                raise ValueError("Storage source changed before completion")
+            request.write(decoded)
         except MemoryError as exc:
             return E_OUTOFMEMORY, str(exc)
         except ValueError as exc:

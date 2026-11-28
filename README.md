@@ -46,15 +46,15 @@ The build recipe writes an ISO and SHA-256 checksum under `os/build-*/`. Test th
 
 | Area | Result | Scope |
 | --- | --- | --- |
-| Runtime and shader formats | 77 Python tests passed and 15 compiled gateway tests passed on Windows. Two Linux-only tests were skipped | Synthetic mapped PE with ordered TLS and Win32 IAT binding, typed file and time imports, scoped TLS, CRT initializers, AMD64 function-table lookup, virtual memory, and DirectStorage reads into mapped memory and across logical 64 KiB XMem pages |
+| Runtime and shader formats | 86 Python tests passed and 17 compiled gateway tests passed on Windows. Two Linux-only tests were skipped | Synthetic mapped PE with ordered TLS and Win32 IAT binding, typed file and time imports, scoped TLS, cross-module IAT and export lookups, CRT initializers, AMD64 function-table lookup, virtual memory, and DirectStorage reads into mapped memory and across logical 64 KiB XMem pages |
 | Host probe | 3 tests passed | Synthetic package inventory and probe behavior. A local Windows probe also confirmed both GPUs and sampled USB I/O |
 | Live-system components | 13 tests passed | Windows-hosted storage, Tk, audio, controller, console fallback and ISO export tests. Physical login on the corrected image remains open |
 | Vulkan | 12,288 matching pixels per GPU, zero validation errors, 3,456 differences detected in the wrong-shader control | Synthetic textured triangle with separate texture and sampler descriptors on Radeon and RTX 3050 under Windows |
 | RDNA2 lowering probe | 12,288 matching pixels per GPU, zero validation errors, 1,728 differences for alternate ISA input 3,456 for the wrong descriptor element, and 1,728 with the SCC branch inverted | Original DXContainer fixture through selected RDNA2 scalar and vector operations, SPIR-V and Vulkan on Windows |
 
-The project owner reported all 14 gateway tests in the previous validation set passing in 3.447 seconds on Debian 13.5 under WSL2, including two-worker static TLS through GS. The owner also reported producing and copying a 962 MiB ISO to Windows. The current revision adds CRT and function-table tests to the gateway suite.
+The project owner reported all 14 gateway tests in the previous validation set passing in 3.447 seconds on Debian 13.5 under WSL2, including two-worker static TLS through GS. The owner also reported producing and copying a 962 MiB ISO to Windows. The current revision also tests calls into a separately mapped AMD64 DLL.
 
-Run `python -m runtime.startup_check path/to/local.exe` to inspect an AMD64 PE and summarize missing symbol candidates, TLS, load configuration and unwind metadata. This command opens the PE read-only and never enters guest code.
+Run `python -m runtime.startup_check path/to/local.exe --dependencies --stage-image` to inspect an AMD64 PE and summarize missing symbol candidates, TLS, load configuration and unwind metadata. The optional flags inspect adjacent DLL exports and verify relocations and TLS in a non-executable memory copy. The command opens the title files read-only.
 
 Open issues include Linux validation of the latest gateway changes, title import coverage, Windows AMD64 exception dispatch, lazy delay-load dispatch, game-facing DirectStorage interface verification, BCPack, full XMem attributes, Xbox shader instruction and resource coverage, physical Linux drivers, game audio and controls, and game save/load. There are no verified gameplay FPS figures.
 

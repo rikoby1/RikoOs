@@ -1,6 +1,6 @@
 # RikoOS Native
 
-RikoOS Native is a research prototype for a USB-bootable, Windows-independent system for studying Xbox Series S compatibility on an x86-64 PC. The long-term target is accurate, stable local GTA VI gameplay. Current evidence covers a synthetic Vulkan scene, selected storage behavior and offline executable inspection. A booted release image and gameplay are still unverified.
+RikoOS Native is an experimental research prototype for a USB-bootable, Windows-independent system for studying Xbox Series S compatibility on an x86-64 PC. **GTA VI playability and physical USB boot are unverified.** Current evidence covers a synthetic Vulkan scene, selected storage behavior and offline executable inspection.
 
 The project is independent of Rockstar Games, Microsoft and Xbox. It contains source code, synthetic fixtures and build recipes. Game executables, console binaries and assets are supplied separately for authorized local research.
 
@@ -45,4 +45,6 @@ The build recipe writes an ISO and SHA-256 checksum under `os/build-*/`. Test th
 
 Open issues include guest import resolution, relocations and TLS, native Scarlett calls, BCPack and page destinations, Xbox shader translation and descriptor behavior, physical Linux drivers, game audio and controls, and game save/load. There are no verified gameplay FPS figures.
 
-[Architecture](ARCHITECTURE.md) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md) · [Licenses and provenance](LICENSES.md)
+RikoOS Native source is available under the [MIT License](LICENSE).
+
+[Architecture](ARCHITECTURE.md) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md) · [Licenses and provenance](LICENSES.md) · [Publishing source updates](RELEASING.md)

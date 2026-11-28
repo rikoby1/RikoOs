@@ -1,6 +1,6 @@
 # License and provenance
 
-The license for RikoOS Native source is pending approval by its copyright holder. This review snapshot does not grant a project-wide open-source license. Add the approved license and update the contribution terms before opening contributions.
+RikoOS Native's original source and documentation are licensed under the [MIT License](LICENSE). External tools and libraries retain their upstream terms. The source publication uses installed dependencies and references the Scarlett request layout without incorporating upstream Rust source.
 
 ## External components and references
 

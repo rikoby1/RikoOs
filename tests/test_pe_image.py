@@ -49,3 +49,48 @@ class ImageTests(unittest.TestCase):
         struct.pack_into("<I", self.data, 0x98 + 16, 0x1040)
         with self.assertRaisesRegex(ValueError, "executable section"):
             self.image()
+
+    def with_imports(self, lookup=0x1060):
+        struct.pack_into("<I", self.data, 0x188 + 8, 0x180)
+        struct.pack_into("<I", self.data, 0x98 + 108, 2)
+        struct.pack_into("<II", self.data, 0x98 + 120, 0x1020, 40)
+        struct.pack_into("<IIIII", self.data, 0x220, lookup, 0, 0, 0x10a0, 0x1080)
+        struct.pack_into("<QQQ", self.data, 0x260 if lookup else 0x280,
+                         0x10c0, (1 << 63) + 42, 0)
+        self.data[0x2a0:0x2a9] = b"Test.dll\0"
+        self.data[0x2c0:0x2c8] = b"\x01\x00Start\0"
+
+    def test_import_names_ordinals_and_iat(self):
+        for lookup in (0x1060, 0):
+            with self.subTest(lookup=lookup):
+                self.with_imports(lookup)
+                by_name, by_ordinal = self.image().imports
+                self.assertEqual((by_name.dll, by_name.symbol, by_name.iat_rva),
+                                 ("Test.dll", "Start", 0x1080))
+                self.assertEqual((by_ordinal.symbol, by_ordinal.ordinal, by_ordinal.iat_rva),
+                                 (None, 42, 0x1088))
+
+    def test_import_rva_in_zero_fill_is_rejected(self):
+        self.with_imports()
+        struct.pack_into("<Q", self.data, 0x260, 0x2000)
+        with self.assertRaisesRegex(ValueError, "outside file-backed"):
+            self.image()
+
+    def test_missing_import_descriptor_terminator(self):
+        self.with_imports()
+        struct.pack_into("<I", self.data, 0x98 + 124, 20)
+        with self.assertRaisesRegex(ValueError, "descriptor terminator"):
+            self.image()
+
+    def test_missing_import_thunk_terminator(self):
+        self.with_imports()
+        struct.pack_into("<I", self.data, 0x220, 0x1178)
+        struct.pack_into("<Q", self.data, 0x378, 0x10c0)
+        with self.assertRaisesRegex(ValueError, "thunk terminator"):
+            self.image()
+
+    def test_invalid_ordinal_bits(self):
+        self.with_imports()
+        struct.pack_into("<Q", self.data, 0x268, (1 << 63) + 65536)
+        with self.assertRaisesRegex(ValueError, "import ordinal"):
+            self.image()

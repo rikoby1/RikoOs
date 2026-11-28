@@ -38,12 +38,12 @@ The build recipe writes an ISO and SHA-256 checksum under `os/build-*/`. Test th
 
 | Area | Result | Scope |
 | --- | --- | --- |
-| Runtime | 20 tests passed in the Windows release review | Synthetic AMD64 PE fixtures, Scarlett storage records, raw/zlib and transactional saves |
+| Runtime | 25 tests passed on Windows | Synthetic AMD64 PE fixtures, including named and ordinal imports, Scarlett storage records, raw/zlib and transactional saves |
 | Host probe | 3 tests passed | Synthetic package inventory and probe behavior. A local Windows probe also confirmed both GPUs and sampled USB I/O |
 | Live-system components | 10 tests passed | Windows-hosted storage policy fixtures, Tk, PCM and controller events. Linux boot and physical devices remain open |
 | Vulkan | 12,288 matching pixels per GPU, zero validation errors, 3,456 differences detected in the wrong-shader control | Synthetic textured triangle on Radeon and RTX 3050 under Windows. Recorded transfer results are synthetic copies through system memory |
 
-Open issues include guest import resolution, relocations and TLS, native Scarlett calls, BCPack and page destinations, Xbox shader translation and descriptor behavior, physical Linux drivers, game audio and controls, and game save/load. There are no verified gameplay FPS figures.
+Open issues include binding guest imports to runtime symbols, delay imports, relocations and TLS, native Scarlett calls, BCPack and page destinations, Xbox shader translation and descriptor behavior, physical Linux drivers, game audio and controls, and game save/load. There are no verified gameplay FPS figures.
 
 RikoOS Native source is available under the [MIT License](LICENSE).
 

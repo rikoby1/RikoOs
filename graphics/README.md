@@ -1,0 +1,22 @@
+# RikoGPU referans testi
+
+Derleme `spirv-val` ile Vulkan 1.1 shader doğrulaması çalıştırır. Yükleme sırasında SPIR-V başlığı sürücüye geçilmeden kontrol edilir. Image ve buffer ayırmaları, seçilen fiziksel GPU ve bellek yığını için kapasiteyi ve sürücü destekliyorsa güncel VK_EXT_memory_budget tahminini kontrol eder. Bu denetim sürücünün ayırma sonucuna ek olarak çalışır.
+
+`python graphics/check.py` proje kökünden CMake ile C++17 programını ve üç GLSL modülünü artımlı derler. Vulkan 1.1, glslc, CMake 3.20+, bir C++ derleyicisi ve varsayılan modda Khronos validation katmanı gerekir. Windows'ta kurulu Visual Studio Build Tools, SDK ve Ninja otomatik aranır. Çıktı `graphics/build/compiled/results.json` dosyasına yazılır. Fiziksel Linux koşusunu donanım raporuyla birlikte etiketlemek gerekir.
+
+`--gpu 1` yalnızca numarası verilen fiziksel aygıtı sınar. Numaralar sürücüye ve oturuma göre değişebilir. `--no-validation` katmanı kapatır. `--output DOSYA` farklı bir sonuç dosyası seçer. Eksik shader, aygıt, katman, bozuk piksel, aktarım uyuşmazlığı veya zaman aşımında komut başarısız olur.
+
+## Ölçüm yöntemi
+
+- 128×96 RGBA8 hedef, mavi arka plan ve tek üçgen. CPU 2×2 dokuyu staging buffer'a yazar. GPU dokuyu optimal tiling ile alır, layout geçişini uygular ve descriptor üzerinden örnekler. Çizim sonrası hedef host belleğine kopyalanır. CPU her pikselin kapsamasını ve beklenen RGBA değerini bağımsız hesaplar.
+- Negatif kontrolde farklı bir fragment shader üçgeni eflatun çizer. Testin tam 3.456 hatalı piksel bildirip başarısız olması gerekir.
+- Her aygıt çifti için 4 MiB'lik adres ve tur bağımlı veri üretilir. Kaynak aygıt belleği → host readback → CPU memcpy → hedef upload → hedef aygıt belleği yolu ölçülür. İki submit/fence beklemesi ile gerekirse invalidation/flush süreye dahildir. Hedefin ek bir readback ile her sözcüğünün doğrulanması süre dışında kalır. Altı turdan ilk tur ısınmadır. Host okumalarında HOST_CACHED tercih edilir. Birleşik bellekli aygıtta device-local tipi fiziksel sistem RAM'ini kullanabilir.
+- Tüm aygıt çiftleri ve aynı aygıt üzerindeki döngüler bağımsız ölçülür. Seri aktarım ölçümü, PRIME sunumu, DMA-BUF paylaşımı, doğrudan peer erişimi, GPU zaman damgası veya oyun kare süresi hakkında sonuç vermez.
+
+## Windows sonuçları
+
+[windows-reference.json](windows-reference.json) senkronizasyon doğrulaması açıkken AMD 1002:1636 ve NVIDIA 10de:25a2 üzerinde ayrı ayrı 12.288 doğru piksel ve sıfır Vulkan hatası kaydetti. Negatif kontrol öngörülen 3.456 pikseli yakaladı. Her aygıt çiftinde 5 ölçümlü aktarım doğrulandı.
+
+[windows-transfer.json](windows-transfer.json) doğrulama katmanı kapalı koşuda 4 MiB için AMD → NVIDIA medyan 2,473 ms, NVIDIA → AMD medyan 2,191 ms kaydetti. Örnek sayısı ve tek yük boyutu kullanım alanını sınırlar. Hedef makinada native Linux üzerinde karşılaştırmalı test ve gerçek bir render/present yükü planlanıyor. Aynı sahnede oyun CPU/GPU süreleri ölçülene kadar otomatik hibrit profil seçimi ertelendi.
+
+İlk Windows yapılandırmasında Visual Studio jeneratörü derleyiciyi bulamadı. Başlangıç betiği kurulu vcvars64 ortamını yükleyip Ninja ile derlemeyi doğruladı.

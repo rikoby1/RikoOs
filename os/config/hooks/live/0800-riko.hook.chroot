@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+systemctl enable riko-storage.service
+# Live-config builds the 'riko' user from /etc/skel.
+mkdir -p /etc/skel
+cat >>/etc/skel/.profile <<'PROFILE'
+if [ "$(tty)" = /dev/tty1 ] && [ -z "${DISPLAY:-}" ]; then
+    exec startx /usr/bin/python3 /opt/riko/console.py -- :0 vt1 -keeptty -nolisten tcp
+fi
+PROFILE
+# Keep the boot volume separate from all writable session state.
+printf 'RESUME=none\n' > /etc/initramfs-tools/conf.d/resume
+update-initramfs -u -k all

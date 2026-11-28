@@ -1,0 +1,13 @@
+[Unit]
+Description=RikoOS read-only USB game volumes
+After=local-fs.target systemd-udevd.service
+
+[Service]
+ExecStart=/usr/bin/python3 -u /opt/riko/storage.py
+Restart=on-failure
+RestartSec=5
+RuntimeDirectory=riko-media riko-data
+RuntimeDirectoryMode=0755
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,88 @@
+import ctypes as c
+from pathlib import Path
+import tempfile
+import unittest
+import zlib
+
+from runtime.scarlett_storage import (
+    E_INVALIDARG, E_INVALIDDATA, E_NOTIMPL, E_PENDING, S_OK, StorageQueue,
+)
+
+
+class GuestRequest(c.LittleEndianStructure):
+    _fields_ = [
+        ("options", c.c_uint64), ("destination", c.c_uint64),
+        ("page_offset", c.c_uint64), ("destination_size", c.c_uint32),
+        ("file", c.c_uint64), ("offset", c.c_uint64), ("source_size", c.c_uint32),
+        ("intermediate", c.c_uint32), ("tag", c.c_uint64), ("name", c.c_uint64),
+    ]
+
+
+def record(offset, size, capacity=16, flags=0, target=0x1000):
+    return bytes(GuestRequest(flags, target, 0, capacity, 0x2000, offset, size, 0, 0, 0))
+
+
+class ScarlettStorageTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.file = Path(directory.name) / "fixture"
+        self.compressed = zlib.compress(b"1234567890123456")
+        self.file.write_bytes(b"abcd" + self.compressed)
+        self.buf = bytearray(b"!" * 16)
+        self.queue = StorageQueue({0x2000: self.file}, {0x1000: self.buf})
+
+    def test_layout_and_submit_boundary(self):
+        self.assertEqual(c.sizeof(GuestRequest), 0x48)
+        self.assertEqual(GuestRequest.file.offset, 0x20)
+        self.assertEqual(GuestRequest.source_size.offset, 0x30)
+        packet = bytearray(record(1, 2))
+        self.queue.enqueue_request(packet)
+        packet[:] = bytes(len(packet))
+        status = self.queue.enqueue_status()
+        self.assertEqual(status.hresult, E_PENDING)
+        self.assertEqual(self.buf, b"!" * 16)
+        self.queue.submit()
+        self.assertEqual(status.hresult, S_OK)
+        self.assertEqual(self.buf, b"bc" + b"!" * 14)
+
+    def test_zlib_exact_output(self):
+        self.queue.enqueue_request(record(4, len(self.compressed), flags=1))
+        status = self.queue.enqueue_status()
+        self.queue.submit()
+        self.assertEqual(status.hresult, S_OK)
+        self.assertEqual(self.buf, b"1234567890123456")
+
+    def test_first_failure_and_marker_reset(self):
+        self.queue.enqueue_request(record(4, len(self.compressed) - 1, flags=1))
+        self.queue.submit()
+        self.assertEqual(self.buf, b"!" * 16)
+        self.queue.enqueue_request(record(0, 4, flags=1 << 21))
+        previous = self.queue.enqueue_status()
+        unsupported = self.queue.enqueue_status()
+        self.queue.submit()
+        self.assertEqual(previous.hresult, E_INVALIDDATA)
+        self.assertTrue(previous.detail)
+        self.assertEqual(unsupported.hresult, S_OK)
+        self.assertEqual(self.buf, b"!" * 16)
+
+    def test_unbound_and_unsupported_requests(self):
+        self.queue.enqueue_request(record(0, 4, flags=1 << 21))
+        flags = self.queue.enqueue_status()
+        self.queue.enqueue_request(record(0, 4, target=42))
+        target = self.queue.enqueue_status()
+        self.queue.submit()
+        self.assertEqual(flags.hresult, E_NOTIMPL)
+        self.assertEqual(target.hresult, E_INVALIDARG)
+        self.assertEqual(self.buf, b"!" * 16)
+
+    def test_capacity_and_malformed_record(self):
+        queue = StorageQueue({}, {}, capacity=1)
+        with self.assertRaises(ValueError):
+            queue.enqueue_request(b"short")
+        marker = queue.enqueue_status()
+        with self.assertRaises(BufferError):
+            queue.enqueue_status()
+        self.assertEqual(marker.hresult, E_PENDING)
+        queue.submit()
+        self.assertEqual(marker.hresult, S_OK)

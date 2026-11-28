@@ -1,0 +1,99 @@
+{
+  "status": "passed",
+  "environment": "windows",
+  "utc": "2026-11-28T16:19:56.417333+00:00",
+  "validation_requested": true,
+  "sync_validation": true,
+  "scene": "sampled_triangle_128x96_v1",
+  "devices": [
+    {
+      "index": 0,
+      "name": "AMD Radeon(TM) Graphics",
+      "vendor_id": "0x1002",
+      "device_id": "0x1636",
+      "pixels_checked": 12288,
+      "driver_version_raw": 8388801,
+      "api_version_raw": 4202678,
+      "mismatched_pixels": 0
+    },
+    {
+      "index": 1,
+      "name": "NVIDIA GeForce RTX 3050 Laptop GPU",
+      "vendor_id": "0x10de",
+      "device_id": "0x25a2",
+      "pixels_checked": 12288,
+      "driver_version_raw": 2584608768,
+      "api_version_raw": 4211039,
+      "mismatched_pixels": 0
+    }
+  ],
+  "staged_transfers": [
+    {
+      "source": 0,
+      "target": 0,
+      "bytes_per_sample": 4194304,
+      "verified_samples": 5,
+      "ms": [
+        2.1551,
+        2.9025,
+        2.1864,
+        2.0709,
+        3.5606
+      ],
+      "median_ms": 2.1864,
+      "median_MiB_s": 1829.4914013904136
+    },
+    {
+      "source": 0,
+      "target": 1,
+      "bytes_per_sample": 4194304,
+      "verified_samples": 5,
+      "ms": [
+        2.1368,
+        2.1559,
+        2.2246,
+        2.1944,
+        2.424
+      ],
+      "median_ms": 2.1944,
+      "median_MiB_s": 1822.8217280349982
+    },
+    {
+      "source": 1,
+      "target": 0,
+      "bytes_per_sample": 4194304,
+      "verified_samples": 5,
+      "ms": [
+        2.7217,
+        2.4956,
+        2.5143,
+        2.8203,
+        2.576
+      ],
+      "median_ms": 2.576,
+      "median_MiB_s": 1552.7950310559006
+    },
+    {
+      "source": 1,
+      "target": 1,
+      "bytes_per_sample": 4194304,
+      "verified_samples": 5,
+      "ms": [
+        2.5545,
+        2.6349,
+        2.5287,
+        2.5506,
+        2.6206
+      ],
+      "median_ms": 2.5545,
+      "median_MiB_s": 1565.8641612840086
+    }
+  ],
+  "validation_errors": 0,
+  "negative_control": {
+    "gpu": 0,
+    "expected_wrong_pixels": 3456,
+    "observed_wrong_pixels": 3456,
+    "rejected": true
+  }
+}

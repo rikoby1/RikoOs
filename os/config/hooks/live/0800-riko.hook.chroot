@@ -1,13 +1,20 @@
 #!/bin/sh
 set -eu
 systemctl enable riko-storage.service
-# Live-config builds the 'riko' user from /etc/skel.
+# Minimal images omit Recommends. Fail the build if user creation is unavailable.
+if [ ! -x /usr/lib/user-setup/user-setup-apply ]; then
+    echo 'Debian Live user-setup is missing. The console account cannot be created.' >&2
+    exit 1
+fi
+
+# Debian live-config creates the live user and copies this profile from /etc/skel.
 mkdir -p /etc/skel
 cat >>/etc/skel/.profile <<'PROFILE'
-if [ "$(tty)" = /dev/tty1 ] && [ -z "${DISPLAY:-}" ]; then
-    exec startx /usr/bin/python3 /opt/riko/console.py -- :0 vt1 -keeptty -nolisten tcp
+if [ -r "$HOME/.riko-session" ]; then
+    . "$HOME/.riko-session"
 fi
 PROFILE
+
 # Keep the boot volume separate from all writable session state.
 printf 'RESUME=none\n' > /etc/initramfs-tools/conf.d/resume
 update-initramfs -u -k all

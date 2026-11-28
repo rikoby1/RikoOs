@@ -1,0 +1,11 @@
+# Keep failsafe and other TTYs available for local diagnostics.
+if [ "$(tty)" = /dev/tty1 ] && [ -z "${DISPLAY:-}" ]; then
+    case " $(cat /proc/cmdline) " in
+        *' riko.textmode=1 '*) ;;
+        *)
+            if ! startx /usr/bin/python3 /opt/riko/console.py -- :0 vt1 -keeptty -nolisten tcp; then
+                printf '%s\n' 'RikoOS graphics failed to start. The console remains available.' >&2
+            fi
+            ;;
+    esac
+fi

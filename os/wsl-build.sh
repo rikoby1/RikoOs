@@ -33,22 +33,19 @@ tar -C "$source_root" --exclude='build' --exclude='build-*' --exclude='__pycache
     if [[ $mode == --check ]]; then
         python3 -m runtime.check_native_gateway -v
         python3 -m unittest discover -s tests
+        python3 -m unittest discover -s os -p test_boot.py
     else
+        # Hand off through a caller-owned ext4 directory. The root build tree
+        # stays private and Windows-visible files are written by the caller.
+        stage=$(mktemp -d "$work/export-XXXXXXXX")
         if [[ $(id -u) == 0 ]]; then
-            sh os/build.sh
+            sh os/build.sh --export "$stage"
         else
-            sudo sh os/build.sh
+            sudo sh os/build.sh --export "$stage"
         fi
-        mapfile -t images < <(find os -maxdepth 2 -name live-image-amd64.hybrid.iso -type f)
-        if [[ ${#images[@]} != 1 ]]; then
-            echo "Expected one hybrid ISO, found ${#images[@]}." >&2
-            exit 1
-        fi
-        iso=${images[0]}
         (
-            cd "$(dirname -- "$iso")"
-            sha256sum -c image.sha256
-            cp -- "$(basename -- "$iso")" image.sha256 "$results/"
+            cd "$stage"
+            cp -- live-image-amd64.hybrid.iso image.sha256 "$results/"
         )
         (cd "$results" && sha256sum -c image.sha256)
     fi

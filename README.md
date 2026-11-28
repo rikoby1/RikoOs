@@ -1,6 +1,6 @@
 # RikoOS Native
 
-RikoOS Native is an experimental research prototype for a USB-bootable, Windows-independent system for studying Xbox Series S compatibility on an x86-64 PC. **GTA VI playability and physical USB boot are unverified.** Current evidence covers a synthetic Vulkan scene, selected storage behavior and offline executable inspection.
+RikoOS Native is an experimental research prototype for a USB-bootable, Windows-independent system for studying Xbox Series S compatibility on an x86-64 PC. **GTA VI playability is unverified.** The project owner reported that the first ISO booted from USB through the Debian login prompt on the target laptop. The corrected login and graphical session await a physical retest. Current evidence covers a synthetic Vulkan scene, selected storage behavior and offline executable inspection.
 
 The project is independent of Rockstar Games, Microsoft and Xbox. It contains source code, synthetic fixtures and build recipes. Game executables, console binaries and assets are supplied separately for authorized local research.
 
@@ -40,15 +40,15 @@ sh os/prepare-builder.sh --install
 sh os/build.sh
 ```
 
-The build recipe writes an ISO and SHA-256 checksum under `os/build-*/`. Test the ISO in a UEFI VM with host disk passthrough disabled. On a physical machine, use a dedicated USB and verify the target device before writing the image. Physical boot, driver behavior and Secure Boot still need testing. [Builder comparison](os/BUILD-ENVIRONMENT.md)
+The build recipe writes an ISO and SHA-256 checksum under `os/build-*/`. Test the ISO in a UEFI VM with host disk passthrough disabled. On a physical machine, use a dedicated USB and verify the target device before writing the image. The first physical boot reached tty1 and exposed an automatic-login failure. The revised recipe includes Debian's user-setup helper and keeps the text shell available if Xorg fails. [Builder comparison](os/BUILD-ENVIRONMENT.md)
 
 ## Test evidence and limitations
 
 | Area | Result | Scope |
 | --- | --- | --- |
-| Runtime and shader formats | 73 Python tests passed and 15 compiled gateway tests passed on Windows. Two Linux-only tests were skipped | Synthetic mapped PE with ordered TLS and Win32 IAT binding, typed file and time imports, scoped TLS, CRT initializers, AMD64 function-table lookup, virtual memory, and DirectStorage reads into mapped memory and across logical 64 KiB XMem pages |
+| Runtime and shader formats | 77 Python tests passed and 15 compiled gateway tests passed on Windows. Two Linux-only tests were skipped | Synthetic mapped PE with ordered TLS and Win32 IAT binding, typed file and time imports, scoped TLS, CRT initializers, AMD64 function-table lookup, virtual memory, and DirectStorage reads into mapped memory and across logical 64 KiB XMem pages |
 | Host probe | 3 tests passed | Synthetic package inventory and probe behavior. A local Windows probe also confirmed both GPUs and sampled USB I/O |
-| Live-system components | 10 tests passed | Windows-hosted storage policy fixtures, Tk, PCM and controller events. Linux boot and physical devices remain open |
+| Live-system components | 13 tests passed | Windows-hosted storage, Tk, audio, controller, console fallback and ISO export tests. Physical login on the corrected image remains open |
 | Vulkan | 12,288 matching pixels per GPU, zero validation errors, 3,456 differences detected in the wrong-shader control | Synthetic textured triangle with separate texture and sampler descriptors on Radeon and RTX 3050 under Windows |
 | RDNA2 lowering probe | 12,288 matching pixels per GPU, zero validation errors, 1,728 differences for alternate ISA input 3,456 for the wrong descriptor element, and 1,728 with the SCC branch inverted | Original DXContainer fixture through selected RDNA2 scalar and vector operations, SPIR-V and Vulkan on Windows |
 

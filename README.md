@@ -16,12 +16,15 @@ From the checkout root:
 
 ```sh
 python -m unittest discover -s tests -v
+python -m runtime.check_native_gateway -v
 python -m unittest discover -s probe -v
 python -m unittest discover -s os -v
 python graphics/check.py
 ```
 
 Run the GPU command before the OS suite to exercise the console's real GPU action. Environment-dependent tests can skip when Tk or the compiled renderer is unavailable. To inspect the host, run `python probe/rikoprobe.py --output hardware-report.json`. Keep raw reports local.
+
+The native gateway test requires x86-64 and `rustc` with a working host linker. It compiles a synthetic fixture and runs it against the existing storage queue. Its documented host run is Windows.
 
 ## Build the Debian Live ISO
 
@@ -38,7 +41,7 @@ The build recipe writes an ISO and SHA-256 checksum under `os/build-*/`. Test th
 
 | Area | Result | Scope |
 | --- | --- | --- |
-| Runtime | 32 tests passed on Windows | Synthetic AMD64 PE imports, DIR64 relocation, TLS initialization, selected host calls, Scarlett storage and saves |
+| Runtime | 34 Python tests and 2 compiled gateway tests passed on Windows | Synthetic AMD64 PE mapping, imports, DIR64 relocation, TLS initialization, selected host calls, Scarlett storage and saves |
 | Host probe | 3 tests passed | Synthetic package inventory and probe behavior. A local Windows probe also confirmed both GPUs and sampled USB I/O |
 | Live-system components | 10 tests passed | Windows-hosted storage policy fixtures, Tk, PCM and controller events. Linux boot and physical devices remain open |
 | Vulkan | 12,288 matching pixels per GPU, zero validation errors, 3,456 differences detected in the wrong-shader control | Synthetic textured triangle with separate texture and sampler descriptors on Radeon and RTX 3050 under Windows |

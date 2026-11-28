@@ -3,7 +3,8 @@ import tempfile
 from pathlib import Path
 import unittest
 
-from runtime.pe_image import read_image
+from runtime.guest import patch_image, resolve_imports
+from runtime.pe_image import map_image, read_image
 
 
 class ImageTests(unittest.TestCase):
@@ -134,3 +135,21 @@ class ImageTests(unittest.TestCase):
         struct.pack_into("<Q", self.data, 0x300, base + 0x2000)
         with self.assertRaisesRegex(ValueError, "outside file-backed"):
             self.image()
+
+    def test_map_sections_and_bind_imports(self):
+        self.with_imports()
+        self.data[0x37f:0x381] = b"XY"
+        self.path.write_bytes(self.data)
+        image, mapped = map_image(self.path)
+        self.assertEqual(mapped[:0x200], self.data[:0x200])
+        self.assertEqual(mapped[0x117f:0x1181], b"X\0")
+        self.assertEqual(mapped[0x2000:0x2040], bytes(64))
+        exports = {("test.dll", "Start"): 0x9000, ("test.dll", 42): 0x9008}
+        patch_image(mapped, image, image.base, resolve_imports(image.imports, exports))
+        self.assertEqual(struct.unpack_from("<QQ", mapped, 0x1080), (0x9000, 0x9008))
+        self.assertEqual(self.path.read_bytes(), self.data)
+
+    def test_map_rejects_oversized_image(self):
+        self.path.write_bytes(self.data)
+        with self.assertRaisesRegex(ValueError, "mapping limit"):
+            map_image(self.path, max_image_size=1024)

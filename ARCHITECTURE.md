@@ -3,7 +3,8 @@
 | Component | Implemented | Next boundary |
 | --- | --- | --- |
 | `os/` | Debian Live build recipe, UEFI GRUB configuration, Tk console and USB volume service | UEFI VM boot, then physical AMD/NVIDIA Linux testing |
-| `runtime/pe_image.py`, `guest.py`, `import_inventory.py` | PE32+ sections, named and ordinal imports, RVA delay descriptors, DIR64 relocations, TLS template and callbacks. Explicit IAT binding and relocation on a mapped bytearray. Import grouping and synthetic host calls | Native guest entry, lazy delay-load dispatch, TLS callback execution and the guest call gateway |
+| `runtime/pe_image.py`, `guest.py`, `import_inventory.py` | PE32+ section mapping into bounded, non-executable bytearrays. Named and ordinal imports, RVA delay descriptors, DIR64 relocations, TLS metadata, explicit IAT binding and import grouping | Running an entry point from a mapped PE, lazy delay-load dispatch and thread TLS |
+| `runtime/native_gateway.rs` | Compiled x64 fixture drives ordered TLS process-attach callbacks and an indirect Win64 import into the synthetic DirectStorage dispatch | Linux Win64 to SysV verification and COM-style queue objects |
 | `runtime/scarlett_storage.py` and `stream.py` | 72-byte request decoding, serialized submit, completion markers and bounded raw/zlib reads into flat buffers | Guest call table, page-backed writes, further codecs |
 | `graphics/` | Vulkan textured reference scene, SPIR-V validation, per-heap allocation checks and staged-copy tests | Console resource descriptors, shader translation and representative scenes |
 | `runtime/saves.py` | Transactional SQLite slots, revisions, integrity checks and backup | Binding to the title save API and physical detach testing |

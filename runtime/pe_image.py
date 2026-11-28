@@ -196,6 +196,17 @@ def _read_tls(read, sections, base, rva, size):
 
 
 def read_image(path: Path) -> Image:
+    return _inspect_image(path, None)
+
+
+def map_image(path: Path, max_image_size=256 * 1024 * 1024) -> tuple[Image, bytearray]:
+    """Read and map the PE through a single file handle into a non-executable buffer."""
+    if type(max_image_size) is not int or max_image_size <= 0:
+        raise ValueError("Expected a positive PE image limit")
+    return _inspect_image(path, max_image_size)
+
+
+def _inspect_image(path, max_image_size):
     with path.open("rb") as f:
         file_size = os.fstat(f.fileno()).st_size
 
@@ -225,6 +236,8 @@ def read_image(path: Path) -> Image:
         entry, = struct.unpack_from("<I", optional, 16)
         base, = struct.unpack_from("<Q", optional, 24)
         image_size, header_size = struct.unpack_from("<II", optional, 56)
+        if max_image_size is not None and image_size > max_image_size:
+            raise ValueError("PE image exceeds the mapping limit")
         directory_count, = struct.unpack_from("<I", optional, 108)
         if directory_count > (len(optional) - 112) // 8:
             raise ValueError("PE data directories exceed the optional header")
@@ -263,7 +276,22 @@ def read_image(path: Path) -> Image:
         delay = _read_imports(read, sections, *directory(13), delay=True)
         relocations = _read_relocations(read, sections, *directory(5))
         tls = _read_tls(read, sections, base, *directory(9))
-        return Image(base, image_size, entry, tuple(sections), imports, delay, relocations, tls)
+        image = Image(base, image_size, entry, tuple(sections), imports, delay, relocations, tls)
+        if max_image_size is None:
+            return image
+
+        mapped = bytearray(image.size)
+        view = memoryview(mapped)
+        f.seek(0)
+        if f.readinto(view[:header_size]) != header_size:
+            raise ValueError("Incomplete PE header mapping")
+        for section in image.sections:
+            size = min(section.virtual_size, section.raw_size)
+            if size:
+                f.seek(section.raw_offset)
+                if f.readinto(view[section.rva:section.rva + size]) != size:
+                    raise ValueError("Incomplete PE section mapping")
+        return image, mapped
 
 
 def main():

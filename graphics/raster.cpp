@@ -238,7 +238,7 @@ static VkShaderModule shader(VkDevice device, const std::filesystem::path& path,
 }
 
 
-static void verifyWave64(Gpu& gpu, const std::filesystem::path& shaders, uint32_t deviceIndex) {
+static void verifyWave64(Gpu& gpu, const std::filesystem::path& shaders, uint32_t deviceIndex, int sourceLane) {
     constexpr uint32_t groups = 4, rounds = 2, lanes = 64, fields = 5;
     VkPhysicalDeviceSubgroupProperties subgroup{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
     VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
@@ -324,7 +324,8 @@ static void verifyWave64(Gpu& gpu, const std::filesystem::path& shaders, uint32_
             uint32_t prefix = 0;
             for (uint32_t lane = 0; lane < lanes; ++lane, actual += fields) {
                 const uint32_t expected[]{uint32_t(ballot), uint32_t(ballot >> 32), prefix,
-                    group * 1000u + round * 100u + (lane ^ 32u), subgroup.subgroupSize};
+                    group * 1000u + round * 100u + (sourceLane < 0 ? (lane ^ 32u) : uint32_t(sourceLane)),
+                    subgroup.subgroupSize};
                 if (!std::equal(std::begin(expected), std::end(expected), actual))
                     throw std::runtime_error("Wave64 compute result differs at group " + std::to_string(group) +
                                              ", round " + std::to_string(round) + ", lane " + std::to_string(lane));
@@ -661,7 +662,7 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL debug(VkDebugUtilsMessageSeverityFlagBitsE
     return VK_FALSE;
 }
 
-static void run(const std::filesystem::path& shaders, bool validation, int selected, bool wave64) {
+static void run(const std::filesystem::path& shaders, bool validation, int selected, bool wave64, int sourceLane) {
     VkApplicationInfo ai{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     ai.apiVersion = VK_API_VERSION_1_1;
     ai.pApplicationName = "RikoGPU reference";
@@ -709,7 +710,7 @@ static void run(const std::filesystem::path& shaders, bool validation, int selec
         gpus[i] = std::make_unique<Gpu>(devices[i], wave64 ? VK_QUEUE_COMPUTE_BIT : VK_QUEUE_GRAPHICS_BIT);
         auto& gpu = *gpus[i];
         if (wave64) {
-            verifyWave64(gpu, shaders, i);
+            verifyWave64(gpu, shaders, i, sourceLane);
             continue;
         }
         auto mismatched = raster(gpu,shaders);
@@ -727,11 +728,14 @@ static void run(const std::filesystem::path& shaders, bool validation, int selec
 
 int main(int argc, char** argv) {
     try {
-        if (argc < 2 || argc > 5 || (argc == 5 && std::string(argv[4]) != "wave64"))
-            throw std::runtime_error("rikogpu SHADER_DIR [on|off] [GPU_INDEX] [wave64]");
+        if (argc < 2 || argc > 6 || (argc >= 5 && std::string(argv[4]) != "wave64"))
+            throw std::runtime_error("rikogpu SHADER_DIR [on|off] [GPU_INDEX] [wave64 [SOURCE_LANE]]");
         bool validation = argc < 3 || std::string(argv[2]) == "on";
         int selected = argc < 4 ? -1 : std::stoi(argv[3]);
-        run(argv[1], validation, selected, argc == 5);
+        const int sourceLane = argc < 6 ? -1 : std::stoi(argv[5]);
+        if (sourceLane < -1 || sourceLane > 63)
+            throw std::runtime_error("Wave64 source lane is out of range");
+        run(argv[1], validation, selected, argc >= 5, sourceLane);
         std::cout << "validation_errors\t" << errors.load() << '\n';
         return errors.load() ? 1 : 0;
     } catch (const std::exception& e) {

@@ -100,6 +100,29 @@ def startup_unwind(image, mapped):
                 return memoryview(mapped)[rva:rva + size]
         raise ValueError("Unwind metadata is outside file-backed sections")
 
+    imports = {item.iat_rva: item for item in (*image.imports, *image.delay_imports)}
+
+    def handler_metadata(chain):
+        try:
+            thunk = read(chain.handler_rva, 6, executable=True)
+        except ValueError:
+            return {}
+        if thunk[:2] != b"\xff\x25":
+            return {}
+        iat = chain.handler_rva + 6 + struct.unpack_from("<i", thunk, 2)[0]
+        provider = imports.get(iat)
+        if provider is None or provider.symbol is None:
+            return {}
+        data = {"handler_import": {"dll": provider.dll.lower(), "symbol": provider.symbol}}
+        if provider.symbol == "__CxxFrameHandler4":
+            info, = struct.unpack("<I", read(chain.handler_data_rva, 4))
+            flags = read(info, 1)[0]
+            if flags & 0x80:
+                raise ValueError("Unsupported C++ FH4 function-info flags")
+            data["fh4"] = {"unwind_map": bool(flags & 8), "try_map": bool(flags & 16),
+                           "ehs": bool(flags & 32), "noexcept": bool(flags & 64)}
+        return data
+
     callbacks = image.tls.callbacks if image.tls else ()
     targets = sorted([(image.entry, "entry"), *((rva, f"tls_{i}") for i, rva in enumerate(callbacks))])
     report = {}
@@ -123,6 +146,8 @@ def startup_unwind(image, mapped):
                 report[name] = {"status": "metadata_parsed", "records": chain.records,
                                 "exception_handler": bool(chain.handler_flags & EXCEPTION_HANDLER),
                                 "termination_handler": bool(chain.handler_flags & TERMINATION_HANDLER)}
+                if chain.handler_rva is not None:
+                    report[name].update(handler_metadata(chain))
             except ValueError as exc:
                 report[name] = {"status": "rejected", "reason": str(exc)}
     for _, name in targets[cursor:]:

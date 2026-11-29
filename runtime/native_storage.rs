@@ -9,6 +9,12 @@ const E_INVALIDARG: u32 = 0x8007_0057;
 const OPEN_FILE: u32 = 0x100;
 const CLOSE_FILE: u32 = 0x101;
 const FILE_OFFSET: usize = 0x20;
+const MIB: u32 = 1024 * 1024;
+const FACTORY_X2: [u8; 16] = [
+    0x11, 0x9d, 0x95, 0x62, 0x5f, 0xd4, 0x84, 0x48, 0xa0, 0xa3, 0xf7, 0x86, 0x2e, 0xa2, 0x43, 0xae,
+];
+const UNKNOWN: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
+const E_NOINTERFACE: u32 = 0x8000_4002;
 const E_FAIL: u32 = 0x8000_4005;
 
 // The fixture owns the allocation. The last reference closes its host handle.
@@ -103,6 +109,7 @@ struct Queue<'a> {
     file: &'a File,
     pending_files: Cell<u32>,
     marked: Cell<bool>,
+    staging_bytes: Cell<u32>,
 }
 
 #[repr(C)]
@@ -123,6 +130,11 @@ impl Queue<'_> {
 }
 
 extern "win64" fn enqueue_request(queue: &Queue<'_>, request: &[u8; REQUEST_SIZE]) {
+    let stored = u32::from_le_bytes(request[0x30..0x34].try_into().unwrap());
+    if stored > queue.staging_bytes.get() {
+        queue.record_error(E_INVALIDARG);
+        return;
+    }
     let file = queue.file;
     let pointer = u64::from_le_bytes(request[FILE_OFFSET..FILE_OFFSET + 8].try_into().unwrap());
     if pointer != ptr::from_ref(file) as u64 || (file.vtable.add_ref)(file) == 0 {
@@ -176,31 +188,88 @@ static QUEUE: QueueMethods = QueueMethods {
     submit,
 };
 
-thread_local! {
-    static FIXTURE_FACTORY: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+#[derive(Clone, Copy)]
+struct FactoryScope {
+    factory: usize,
+    iid_start: usize,
+    iid_end: usize,
 }
 
-struct RestoreFactory(Option<(usize, usize)>);
+thread_local! {
+    static FIXTURE_FACTORY: Cell<Option<FactoryScope>> = const { Cell::new(None) };
+}
 
+struct RestoreFactory(Option<FactoryScope>);
 impl Drop for RestoreFactory {
     fn drop(&mut self) {
         FIXTURE_FACTORY.with(|factory| factory.set(self.0));
     }
 }
 
-extern "win64" fn get_factory(iid: usize, out: usize) -> u32 {
+fn scoped_iid(scope: FactoryScope, iid: usize) -> Option<[u8; 16]> {
+    if iid < scope.iid_start || iid.checked_add(16)? > scope.iid_end {
+        return None;
+    }
+    Some(unsafe { ptr::read_unaligned(iid as *const [u8; 16]) })
+}
+
+fn clear_factory_out(out: usize) -> bool {
     if !super::native_win32::writable(out, 8) {
-        return E_INVALIDARG;
+        return false;
     }
     unsafe { ptr::write_unaligned(out as *mut usize, 0) };
-    let Some((factory, fixture_iid)) = FIXTURE_FACTORY.with(Cell::get) else {
+    true
+}
+
+extern "win64" fn get_factory(iid: usize, out: usize) -> u32 {
+    if !clear_factory_out(out) {
+        return E_INVALIDARG;
+    }
+    let Some(scope) = FIXTURE_FACTORY.with(Cell::get) else {
         return 0x8000_4001; // E_NOTIMPL
     };
-    if iid != fixture_iid {
-        return 0x8000_4002; // E_NOINTERFACE
+    if scoped_iid(scope, iid) != Some(FACTORY_X2) {
+        return E_NOINTERFACE;
     }
-    unsafe { ptr::write_unaligned(out as *mut usize, factory) };
+    let factory = unsafe { &*(scope.factory as *const Factory<'_>) };
+    put_factory(factory, out)
+}
+
+fn put_factory(factory: &Factory<'_>, out: usize) -> u32 {
+    if factory_add_ref(factory) == 0 {
+        return E_FAIL;
+    }
+    unsafe { ptr::write_unaligned(out as *mut usize, ptr::from_ref(factory) as usize) };
     0
+}
+
+extern "win64" fn factory_query(factory: &Factory<'_>, iid: usize, out: usize) -> u32 {
+    if !clear_factory_out(out) {
+        return E_INVALIDARG;
+    }
+    let Some(scope) = FIXTURE_FACTORY.with(Cell::get) else {
+        return E_NOINTERFACE;
+    };
+    if scope.factory != ptr::from_ref(factory) as usize
+        || !matches!(scoped_iid(scope, iid), Some(FACTORY_X2 | UNKNOWN))
+    {
+        return E_NOINTERFACE;
+    }
+    put_factory(factory, out)
+}
+
+extern "win64" fn factory_add_ref(factory: &Factory<'_>) -> u32 {
+    let Some(next) = factory.references.get().checked_add(1) else {
+        return 0;
+    };
+    factory.references.set(next);
+    next
+}
+
+extern "win64" fn factory_release(factory: &Factory<'_>) -> u32 {
+    let next = factory.references.get().saturating_sub(1);
+    factory.references.set(next);
+    next
 }
 
 pub fn fixture_factory_export() -> usize {
@@ -214,11 +283,15 @@ struct Factory<'a> {
     file: &'a File,
     path: *const u16,
     mapped: bool,
+    references: Cell<u32>,
+    queue_created: Cell<bool>,
 }
 
 #[repr(C)]
 struct FactoryMethods {
-    reserved: [usize; 3],
+    query_interface: extern "win64" fn(&Factory<'_>, usize, usize) -> u32,
+    add_ref: extern "win64" fn(&Factory<'_>) -> u32,
+    release: extern "win64" fn(&Factory<'_>) -> u32,
     open_file: for<'a> extern "win64" fn(&Factory<'a>, *const u16, *const u8, *mut usize) -> u32,
     unused_after_open: usize,
     create_status: for<'a> extern "win64" fn(
@@ -228,7 +301,9 @@ struct FactoryMethods {
         *const u8,
         &mut Option<&'a Status>,
     ) -> u32,
-    unused: [usize; 4],
+    unused_before_staging: [usize; 2],
+    set_staging: extern "win64" fn(&Factory<'_>, u32) -> u32,
+    unused_after_staging: usize,
     create_queue: for<'a> extern "win64" fn(
         &Factory<'a>,
         &QueueDesc,
@@ -253,6 +328,9 @@ extern "win64" fn open_file<'a>(
     }
     unsafe { ptr::write_unaligned(out, 0) };
     let file = factory.file;
+    if factory.queue.staging_bytes.get() == 0 {
+        return E_INVALIDARG;
+    }
     if !ptr::eq(path, factory.path) || !iid.is_null() || file.references.get() != 0 {
         return E_INVALIDARG;
     }
@@ -300,19 +378,35 @@ extern "win64" fn create_queue<'a>(
     out: &mut Option<&'a Queue<'a>>,
 ) -> u32 {
     *out = None;
-    if desc.capacity < 2 {
+    if desc.capacity < 2 || factory.queue.staging_bytes.get() == 0 {
         return E_INVALIDARG;
     }
+    factory.queue_created.set(true);
     *out = Some(factory.queue);
     0
 }
 
+extern "win64" fn set_staging(factory: &Factory<'_>, bytes: u32) -> u32 {
+    if bytes % MIB != 0 || !matches!(bytes / MIB, 0 | 16 | 20 | 24 | 28 | 32) {
+        return E_INVALIDARG;
+    }
+    if factory.queue_created.get() || factory.file.references.get() != 0 {
+        return E_FAIL;
+    }
+    factory.queue.staging_bytes.set(bytes);
+    0
+}
+
 static FACTORY: FactoryMethods = FactoryMethods {
-    reserved: [0; 3],
+    query_interface: factory_query,
+    add_ref: factory_add_ref,
+    release: factory_release,
     open_file,
     unused_after_open: 0,
     create_status,
-    unused: [0; 4],
+    unused_before_staging: [0; 2],
+    set_staging,
+    unused_after_staging: 0,
     create_queue,
 };
 
@@ -340,6 +434,7 @@ fn with_factory<T>(
         file: &file,
         pending_files: Cell::new(0),
         marked: Cell::new(false),
+        staging_bytes: Cell::new(32 * MIB),
     };
     let factory = Factory {
         vtable: black_box(&FACTORY),
@@ -347,6 +442,8 @@ fn with_factory<T>(
         file: &file,
         path,
         mapped,
+        references: Cell::new(0),
+        queue_created: Cell::new(false),
     };
     let result = run(&factory);
     if file.references.get() != 0 {
@@ -360,11 +457,16 @@ fn with_factory<T>(
 pub fn with_mapped_factory<T>(
     dispatch: HostDispatch,
     path: usize,
-    iid: usize,
+    iid_start: usize,
+    iid_end: usize,
     run: impl FnOnce() -> T,
 ) -> T {
     with_factory(dispatch, path as *const u16, true, |factory| {
-        let installed = Some((ptr::from_ref(factory) as usize, iid));
+        let installed = Some(FactoryScope {
+            factory: ptr::from_ref(factory) as usize,
+            iid_start,
+            iid_end,
+        });
         let _restore = RestoreFactory(FIXTURE_FACTORY.with(|active| active.replace(installed)));
         run()
     })

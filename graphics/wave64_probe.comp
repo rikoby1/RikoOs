@@ -16,7 +16,12 @@ void main() {
     for (uint round = 0u; round < 2u; ++round) {
         bool predicate = (lane + round) % 3u != 1u;
         uint value = group * 1000u + round * 100u + lane;
-        uvec4 result = wave64_exchange(value, executing, predicate, lane ^ 32u);
+        #ifndef RIKO_READLANE
+        uint source_lane = lane ^ 32u;
+#else
+        uint source_lane = RIKO_READLANE;
+#endif
+        uvec4 result = wave64_exchange(value, executing, predicate, source_lane);
         uint offset = (group * 128u + round * 64u + lane) * 5u;
         for (uint i = 0u; i < 4u; ++i)
             results.words[offset + i] = result[i];

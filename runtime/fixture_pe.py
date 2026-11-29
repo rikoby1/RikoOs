@@ -232,12 +232,14 @@ STORAGE_FACTORY_IMPORT = ("xcrdapi.dll", "DStorageGetFactory")
 
 def make_storage_fixture(physical_imports=()):
     path = "D:\\fixture.bin\0".encode("utf-16-le")
-    marker = b"RikoStorageTest!"  # Original synthetic interface marker.
+    factory_x2 = bytes.fromhex("119d95625fd48448a0a3f7862ea243ae")
+    iunknown = bytes.fromhex("0000000000000000c000000000000046")
+    identifiers = factory_x2 + bytes(16) + factory_x2 + iunknown
     def build(emit, relative, call):
         _storage_entry(emit, relative, call, physical=bool(physical_imports))
 
     return _make_extended_fixture((STORAGE_FACTORY_IMPORT, *physical_imports),
-                                  path.ljust(0x40, b"\0") + marker, build)
+                                  path.ljust(0x40, b"\0") + identifiers, build, text_size=0x400)
 
 
 def _storage_entry(emit, relative, call, *, physical):
@@ -263,10 +265,26 @@ def _storage_entry(emit, relative, call, *, physical):
     relative("48 8d 15", 0x2348)
     call("DStorageGetFactory")
     relative("89 05", 0x2344)
-    relative("48 8d 0d", 0x3040)
+    relative("48 8d 0d", 0x3060)  # Same GUID at a different address.
     relative("48 8d 15", 0x2350)
     call("DStorageGetFactory")
     emit("85 c0 74 05 48 83 c4 28 c3")  # Return the HRESULT on failure.
+
+    relative("48 8b 0d", 0x2350)
+    relative("48 8d 15", 0x3070)
+    relative("4c 8d 05", 0x22c8)
+    emit("48 8b 01 ff 10")
+    relative("89 05", 0x22d0)
+    relative("48 8b 0d", 0x2350)
+    emit("48 8b 01 ff 50 10")
+    relative("89 05", 0x22d4)
+
+    relative("48 8b 0d", 0x2350)
+    emit("ba 00 00 30 01 48 8b 01 ff 50 40")  # Reject 19 MiB.
+    relative("89 05", 0x22d8)
+    relative("48 8b 0d", 0x2350)
+    emit("ba 00 00 00 02 48 8b 01 ff 50 40")  # Title requests 32 MiB.
+    relative("89 05", 0x22dc)
 
     relative("48 8b 0d", 0x2350)  # Factory this pointer.
     relative("48 8d 15", 0x3000)
@@ -285,6 +303,10 @@ def _storage_entry(emit, relative, call, *, physical):
     relative("48 8d 05", 0x2368)
     emit("48 89 44 24 20 48 8b 01 ff 50 28")  # CreateStatusArray.
     emit("85 c0 74 05 48 83 c4 28 c3")
+
+    relative("48 8b 0d", 0x2350)
+    emit("ba 00 00 00 01 48 8b 01 ff 50 40")  # Reject changes while a queue exists.
+    relative("89 05", 0x22e0)
 
     relative("48 8b 05", 0x2358)
     relative("48 89 05", 0x23c0)  # Request source is the COM file pointer.
@@ -332,6 +354,45 @@ def make_static_tls_fixture():
     data[0x240:0x240 + len(code)] = code
     struct.pack_into("<I", data, 0x4e4, 7 << 20)  # IMAGE_SCN_ALIGN_64BYTES.
     return bytes(data)
+
+
+def make_processor_fixture(imports):
+    def entry(emit, relative, call):
+        emit("48 83 ec 28")
+        call("GetCurrentThread")
+        relative("48 89 05", 0x2340)
+        emit("48 89 c1")
+        call("GetProcessId")
+        relative("89 05", 0x2348)
+        call("GetCurrentProcess")
+        emit("48 89 c1")
+        call("GetProcessId")
+        relative("89 05", 0x234c)
+        for feature, rva in ((10, 0x2350), (40, 0x2354), (0x7fffffff, 0x2358)):
+            emit("b9 " + struct.pack("<I", feature).hex(" "))
+            call("IsProcessorFeaturePresent")
+            relative("89 05", rva)
+        emit("31 c0 48 83 c4 28 c3")
+
+    return _make_extended_fixture(imports, b"", entry)
+
+
+def make_pointer_fixture(imports):
+    def entry(emit, relative, call):
+        emit("48 83 ec 28")
+        for source, encoded, decoded in ((None, 0x2340, 0x2348), (0x1080, 0x2350, 0x2358)):
+            if source is None:
+                emit("31 c9")
+            else:
+                relative("48 8d 0d", source)
+            call("EncodePointer")
+            relative("48 89 05", encoded)
+            emit("48 89 c1")
+            call("DecodePointer")
+            relative("48 89 05", decoded)
+        emit("31 c0 48 83 c4 28 c3")
+
+    return _make_extended_fixture(imports, b"", entry)
 
 
 def make_virtual_memory_fixture(imports):
@@ -501,6 +562,46 @@ def make_unwind_fixture(imports, *, unsorted=False):
     table = b"".join(struct.pack("<III", *entry) for entry in records) + bytes((1, 0, 0, 0))
     data = bytearray(_make_extended_fixture(imports, table, _unwind_entry))
     struct.pack_into("<II", data, 0x98 + 112 + 3 * 8, 0x3000, 24)
+    return bytes(data)
+
+
+def make_module_unwind_fixture(imports):
+    def entry(emit, relative, call):
+        emit("48 83 ec 28")
+        for source, indirect, result in (
+            (0x1040, False, 0x2340), (0x2320, True, 0x2350), (0x2328, True, 0x2360),
+        ):
+            relative("48 8b 0d" if indirect else "48 8d 0d", source)
+            relative("48 8d 15", result + 8)
+            call("RtlPcToFileHeader")
+            relative("48 89 05", result)
+        emit("48 83 c4 28 31 c0 c3")
+
+    return _make_extended_fixture(imports, b"", entry)
+
+
+def make_language_handler_fixture():
+    def entry(emit, relative, call):
+        emit("31 c0 c3")
+
+    data = bytearray(_make_extended_fixture((), bytes(32), entry))
+    struct.pack_into("<II", data, 0x98 + 112 + 3 * 8, 0x3000, 12)
+    pos = len(data) - 0x200
+    struct.pack_into("<III", data, pos, 0x1040, 0x1060, 0x300c)
+    data[pos + 12:pos + 16] = bytes((0x19, 0, 0, 0))
+    struct.pack_into("<II", data, pos + 16, 0x1080, 0x52494b4f)
+    # Handler writes EXCEPTION_RECORD flags, establisher frame, Context.Rip,
+    # and the first DWORD of DispatcherContext.HandlerData to guest storage.
+    handler = bytearray()
+    for opcode, rva in (
+        ("8b 41 04 89 05", 0x2340), ("48 89 15", 0x2348),
+        ("49 8b 80 f8 00 00 00 48 89 05", 0x2350), ("49 8b 41 38 8b 00 89 05", 0x2358),
+    ):
+        handler.extend(bytes.fromhex(opcode))
+        handler.extend(struct.pack("<i", rva - (0x1080 + len(handler) + 4)))
+    handler.extend(bytes.fromhex("b8 01 00 00 00 c3"))
+    data[0x280:0x280 + len(handler)] = handler
+    data[0x2c0:0x2c3] = bytes.fromhex("31 c0 c3")  # Separate continuation disposition.
     return bytes(data)
 
 

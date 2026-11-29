@@ -1,5 +1,6 @@
 //! Native ABI subset for known, independently implemented Win32 imports.
 use std::cell::Cell;
+use std::hash::{BuildHasher, RandomState};
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -27,6 +28,60 @@ extern "win64" fn current_process() -> usize {
 
 extern "win64" fn process_id() -> u32 {
     std::process::id()
+}
+
+extern "win64" fn current_thread() -> usize {
+    usize::MAX - 1 // Win32 current-thread pseudo-handle.
+}
+
+fn pointer_cookie() -> usize {
+    static COOKIE: OnceLock<usize> = OnceLock::new();
+    *COOKIE.get_or_init(|| {
+        let seed = RandomState::new().hash_one(std::process::id()) as usize;
+        seed | 1
+    })
+}
+
+extern "win64" fn encode_pointer(pointer: usize) -> usize {
+    let cookie = pointer_cookie();
+    (pointer ^ cookie).rotate_right(cookie as u32)
+}
+
+extern "win64" fn decode_pointer(pointer: usize) -> usize {
+    let cookie = pointer_cookie();
+    pointer.rotate_left(cookie as u32) ^ cookie
+}
+
+extern "win64" fn get_process_id(handle: usize) -> u32 {
+    if handle == current_process() {
+        process_id()
+    } else {
+        set_last_error(6); // The guest currently owns only its process pseudo-handle.
+        0
+    }
+}
+
+extern "win64" fn processor_feature(feature: u32) -> i32 {
+    use std::is_x86_feature_detected as supports;
+    #[allow(unused_unsafe)]
+    let leaf1 = unsafe { std::arch::x86_64::__cpuid(1) };
+    let present = match feature {
+        6 => supports!("sse"),
+        8 => leaf1.edx & (1 << 4) != 0,
+        10 => supports!("sse2"),
+        13 => supports!("sse3"),
+        14 => supports!("cmpxchg16b"),
+        17 => supports!("xsave") && leaf1.ecx & (1 << 27) != 0,
+        36 => supports!("ssse3"),
+        37 => supports!("sse4.1"),
+        38 => supports!("sse4.2"),
+        39 => supports!("avx"),
+        40 => supports!("avx2"),
+        41 => supports!("avx512f"),
+        60 => supports!("bmi2"),
+        _ => false,
+    };
+    i32::from(present)
 }
 
 #[cfg(target_os = "linux")]
@@ -277,6 +332,11 @@ pub fn address(id: u32) -> usize {
         29 => current_process as extern "win64" fn() -> usize as usize,
         55 => sleep as extern "win64" fn(u32) as usize,
         56 => get_system_time as extern "win64" fn(usize) as usize,
+        120 => current_thread as extern "win64" fn() -> usize as usize,
+        121 => get_process_id as extern "win64" fn(usize) -> u32 as usize,
+        122 => processor_feature as extern "win64" fn(u32) -> i32 as usize,
+        123 => encode_pointer as extern "win64" fn(usize) -> usize as usize,
+        124 => decode_pointer as extern "win64" fn(usize) -> usize as usize,
         _ => 0,
     }
 }

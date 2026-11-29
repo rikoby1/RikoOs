@@ -158,12 +158,12 @@ pub extern "C" fn riko_fixture_import() -> usize {
 #[no_mangle]
 pub extern "C" fn riko_win32_export(id: u32) -> usize {
     match id {
-        1..=6 | 19..=21 | 29 | 55..=56 => native_win32::address(id),
+        1..=6 | 19..=21 | 29 | 55..=56 | 120..=124 => native_win32::address(id),
         7..=11 => native_files::address(id),
         24..=25 | 28 => native_vmem::address(id),
         26..=27 => native_xmem::address(id),
         30..=36 | 84..=86 => native_crt::address(id),
-        37 => native_unwind::address(),
+        37 | 119 => native_unwind::address(id),
         38..=40 => native_modules::address(id),
         41..=54 | 128..=151 => native_math::address(id),
         57..=63 => native_process::address(id),
@@ -393,7 +393,7 @@ pub extern "C" fn riko_fixture_factory_export() -> usize {
 
 /// # Safety
 /// Only for the sealed storage PE fixture. path_rva must point to exactly the
-/// fixture's 15 UTF-16 code units, and iid_rva to its fixture interface marker.
+/// fixture's 15 UTF-16 code units, and iid_rva to a 64-byte readable IID span.
 #[no_mangle]
 pub unsafe extern "C" fn riko_start_storage_fixture(
     base: usize,
@@ -408,7 +408,10 @@ pub unsafe extern "C" fn riko_start_storage_fixture(
     let (Some(path), Some(iid)) = (base.checked_add(path_rva), base.checked_add(iid_rva)) else {
         return 0x8007_0057;
     };
-    native_storage::with_mapped_factory(dispatch, path, iid, || unsafe {
+    let Some(iid_end) = iid.checked_add(64) else {
+        return 0x8007_0057;
+    };
+    native_storage::with_mapped_factory(dispatch, path, iid, iid_end, || unsafe {
         let no_callbacks = [];
         riko_start_mapped_fixture(
             base,
@@ -476,15 +479,16 @@ pub unsafe extern "C" fn riko_start_static_tls_chain_fixture(
     library_count: usize,
     tls: *const native_static_tls::TlsInput,
     tls_count: usize,
+    crt_images: *const CrtImage,
 ) -> u32 {
     if tls.is_null() || tls_count > 65 {
         return 0x8007_0057;
     }
     unsafe {
         native_static_tls::execute(std::slice::from_raw_parts(tls, tls_count), || {
-            riko_start_chain_fixture(
+            riko_start_crt_chain_fixture(
                 base, entry, callbacks, count, files, writable_rva, writable_size,
-                libraries, library_count,
+                libraries, library_count, crt_images,
             )
         })
     }
@@ -496,6 +500,9 @@ pub struct CrtImage {
     code_size: usize,
     table_rva: usize,
     table_size: usize,
+    image_size: usize,
+    unwind_rva: usize,
+    unwind_count: usize,
 }
 
 impl CrtImage {
@@ -517,7 +524,8 @@ impl CrtImage {
 /// # Safety
 /// Only for sealed synthetic mappings. Ranges must point to live executable
 /// code and readable initializer tables. The array describes the EXE first,
-/// followed by DLLs in the same order as libraries.
+/// followed by DLLs in the same order as libraries. When image_size is
+/// supplied, the function table must be readable and belong to that image.
 #[no_mangle]
 pub unsafe extern "C" fn riko_start_crt_chain_fixture(
     base: usize,
@@ -537,11 +545,23 @@ pub unsafe extern "C" fn riko_start_crt_chain_fixture(
     let libraries_input = unsafe { std::slice::from_raw_parts(libraries, library_count) };
     let images = unsafe { std::slice::from_raw_parts(images, library_count + 1) };
     let bases = std::iter::once(base).chain(libraries_input.iter().map(|module| module.base));
-    let Some(ranges) = images.iter().zip(bases).map(|(image, base)| image.ranges(base)).collect()
-    else {
-        return 0x8007_0057;
-    };
-    native_crt::with_images(ranges, || unsafe {
+    let mut ranges = Vec::with_capacity(images.len());
+    let mut unwind = Vec::with_capacity(images.len());
+    for (image, base) in images.iter().zip(bases) {
+        let Some(range) = image.ranges(base) else {
+            return 0x8007_0057;
+        };
+        ranges.push(range);
+        if image.image_size != 0 {
+            let Some(table) = base.checked_add(image.unwind_rva) else {
+                return 0x8007_0057;
+            };
+            unwind.push((base, image.image_size, table, image.unwind_count));
+        } else if image.unwind_rva != 0 || image.unwind_count != 0 {
+            return 0x8007_0057;
+        }
+    }
+    let start = || native_crt::with_images(ranges, || unsafe {
         riko_start_chain_fixture(
             base,
             entry,
@@ -553,7 +573,12 @@ pub unsafe extern "C" fn riko_start_crt_chain_fixture(
             libraries,
             library_count,
         )
-    })
+    });
+    if unwind.is_empty() {
+        start()
+    } else {
+        unsafe { native_unwind::with_tables(&unwind, start) }
+    }
 }
 
 /// # Safety
@@ -570,7 +595,9 @@ pub unsafe extern "C" fn riko_start_crt_fixture(
     writable_rva: usize,
     writable_size: usize,
 ) -> u32 {
-    let image = CrtImage { code_rva, code_size, table_rva, table_size };
+    let image = CrtImage {
+        code_rva, code_size, table_rva, table_size, image_size: 0, unwind_rva: 0, unwind_count: 0,
+    };
     let no_callbacks = [];
     let no_libraries = [];
     unsafe {
@@ -590,6 +617,16 @@ pub unsafe extern "C" fn riko_start_crt_fixture(
 }
 
 /// # Safety
+/// See call_handler_fixture. Input must point to a live descriptor.
+#[no_mangle]
+pub unsafe extern "C" fn riko_call_language_handler_fixture(input: *const native_unwind::HandlerInput) -> u32 {
+    let Some(input) = (unsafe { input.as_ref() }) else {
+        return 0x8007_0057;
+    };
+    unsafe { native_unwind::call_handler_fixture(input) }
+}
+
+/// # Safety
 /// For sealed synthetic PE mappings only. The table must remain readable and
 /// immutable for the duration of the call.
 #[no_mangle]
@@ -606,7 +643,7 @@ pub unsafe extern "C" fn riko_start_unwind_fixture(
         return 0x8007_0057;
     };
     unsafe {
-        native_unwind::with_table(base, image_size, table, count, || {
+        native_unwind::with_tables(&[(base, image_size, table, count)], || {
             let no_callbacks = [];
             riko_start_mapped_fixture(
                 base,

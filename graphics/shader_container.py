@@ -20,6 +20,7 @@ class ShaderFormatError(ValueError):
 class NativeStage:
     code: bytes
     wave_size: int
+    shader_kind: int
 
 
 def checked_ranges(ranges, floor, ceiling):
@@ -62,7 +63,7 @@ def extract_native_stages(data):
 def _native_program(program):
     if len(program) < 36 or program[8:12] != b"DXIL" or program[24:28] != b"XDAT":
         raise ShaderFormatError("Unsupported DXIL program layout")
-    size_words, = struct.unpack_from("<I", program, 4)
+    shader_kind, size_words = struct.unpack_from("<HI", program, 2)
     placeholder, placeholder_size = struct.unpack_from("<II", program, 16)
     placeholder += 8
     if (size_words * 4 != len(program) or placeholder_size != 4 or placeholder < 36
@@ -79,14 +80,14 @@ def _native_program(program):
         if offset < placeholder + 4 and end > placeholder:
             if kind != 0x07 or offset > placeholder or end < placeholder + 4:
                 raise ShaderFormatError("XDAT record overlaps the native placeholder")
-    stages = tuple(_decompress_stage(program[offset:offset + size])
+    stages = tuple(_decompress_stage(program[offset:offset + size], shader_kind)
                    for kind, offset, size in entries if kind == 0x0d)
     if not stages:
         raise ShaderFormatError("No native XBCH variant")
     return stages
 
 
-def _decompress_stage(record):
+def _decompress_stage(record, shader_kind):
     if len(record) < 24 or record[:4] != b"XBCH":
         raise ShaderFormatError("Invalid XBCH stage")
     version, compressed_size, _, raw_size = struct.unpack_from("<IIII", record, 4)
@@ -104,4 +105,4 @@ def _decompress_stage(record):
     flags, = struct.unpack_from("<I", raw, 0xd4)
     if code_offset < 0xd8 or code_offset % 4 or not code_size or code_size % 4 or code_offset + code_size > raw_size:
         raise ShaderFormatError("Invalid FSSM code span")
-    return NativeStage(raw[code_offset:code_offset + code_size], 32 if flags & 32 else 64)
+    return NativeStage(raw[code_offset:code_offset + code_size], 32 if flags & 32 else 64, shader_kind)

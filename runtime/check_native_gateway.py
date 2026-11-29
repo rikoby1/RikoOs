@@ -22,12 +22,12 @@ from runtime.pages import PAGE_SIZE, PageMemory
 from runtime.xmem import PhysicalCalls
 from runtime.asset_files import AssetFiles
 from runtime.file_calls import ERROR_INVALID_HANDLE, ERROR_NOT_SUPPORTED, INVALID_HANDLE, FileCalls
-from runtime.fixture_pe import (STORAGE_FACTORY_IMPORT, make_condition_fixture, make_critical_section_fixture, make_crt_exit_fixture, make_crt_fixture, make_ctype_fixture, make_export_library, make_file_fixture, make_fixture, make_initialized_library,
-                                make_math_fixture, make_module_lookup_fixture, make_process_fixture, make_process_library, make_srw_fixture, make_static_tls_fixture, make_storage_fixture, make_thread_fixture,
+from runtime.fixture_pe import (STORAGE_FACTORY_IMPORT, make_condition_fixture, make_critical_section_fixture, make_crt_exit_fixture, make_crt_fixture, make_ctype_fixture, make_export_library, make_file_fixture, make_fixture, make_initialized_library, make_language_handler_fixture,
+                                make_math_fixture, make_module_lookup_fixture, make_module_unwind_fixture, make_pointer_fixture, make_process_fixture, make_process_library, make_processor_fixture, make_srw_fixture, make_static_tls_fixture, make_storage_fixture, make_thread_fixture,
                                 make_unwind_fixture, make_virtual_memory_fixture)
 from runtime.guest import install_tls, patch_image, resolve_imports
-from runtime.native_exports import (CONDITION_SYMBOLS, CRT_CTYPE_SYMBOLS, CRT_EXIT_SYMBOLS, CRT_LOG_REMAINDER_SYMBOLS, CRT_MATH_SYMBOLS, CRT_SYMBOLS, CRT_TRIG_SYMBOLS, CURRENT_PROCESS_SYMBOL, FILE_SYMBOLS, MODULE_SYMBOLS, PROCESS_SYMBOLS, SRW_SYMBOLS, SYNC_SYMBOLS, PHYSICAL_SYMBOLS,
-                                    THREAD_SYMBOLS, TIME_SYMBOLS, UNWIND_LOOKUP, VMEM_QUERY_SYMBOL, VMEM_SYMBOLS,
+from runtime.native_exports import (CONDITION_SYMBOLS, CRT_CTYPE_SYMBOLS, CRT_EXIT_SYMBOLS, CRT_LOG_REMAINDER_SYMBOLS, CRT_MATH_SYMBOLS, CRT_SYMBOLS, CRT_TRIG_SYMBOLS, CURRENT_PROCESS_SYMBOL, FILE_SYMBOLS, MODULE_SYMBOLS, POINTER_SYMBOLS, PROCESSOR_SYMBOLS, PROCESS_SYMBOLS, SRW_SYMBOLS, SYNC_SYMBOLS, PHYSICAL_SYMBOLS,
+                                    THREAD_SYMBOLS, TIME_SYMBOLS, UNWIND_LOOKUP, UNWIND_PC, VMEM_QUERY_SYMBOL, VMEM_SYMBOLS,
                                     WIN32_CLOCK_SYMBOLS, WIN32_SYMBOLS, XMEM_SYMBOLS, win32_bindings)
 from runtime.native_image import EXECUTE, READ, WRITE, check_code_targets, load_fixture, page_permissions
 from runtime.module_calls import LoadedModule, ModuleCalls
@@ -46,8 +46,17 @@ class ModuleInitializer(ctypes.Structure):
     ]
 
 
+class HandlerInput(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_size_t) for name in (
+        "image_base", "image_size", "code_begin", "code_end", "handler",
+        "handler_data", "function_entry", "control_pc", "frame",
+    )] + [("code", ctypes.c_uint32), ("flags", ctypes.c_uint32)]
+
+
 class CrtImage(ctypes.Structure):
-    _fields_ = [(name, ctypes.c_size_t) for name in ("code_rva", "code_size", "table_rva", "table_size")]
+    _fields_ = [(name, ctypes.c_size_t) for name in (
+        "code_rva", "code_size", "table_rva", "table_size", "image_size", "unwind_rva", "unwind_count",
+    )]
 
 
 class TlsInput(ctypes.Structure):
@@ -93,6 +102,8 @@ class NativeGateway(unittest.TestCase):
             FILE_HOST, ctypes.c_size_t, ctypes.c_size_t,
         ]
         cls.library.riko_start_mapped_fixture.restype = ctypes.c_uint32
+        cls.library.riko_call_language_handler_fixture.argtypes = [ctypes.POINTER(HandlerInput)]
+        cls.library.riko_call_language_handler_fixture.restype = ctypes.c_uint32
         cls.library.riko_start_chain_fixture.argtypes = [
             *cls.library.riko_start_mapped_fixture.argtypes, ctypes.POINTER(ModuleInitializer), ctypes.c_size_t,
         ]
@@ -124,7 +135,7 @@ class NativeGateway(unittest.TestCase):
             ]
             cls.library.riko_start_static_tls_fixture.restype = ctypes.c_uint32
             cls.library.riko_start_static_tls_chain_fixture.argtypes = [
-                *cls.library.riko_start_chain_fixture.argtypes, ctypes.POINTER(TlsInput), ctypes.c_size_t,
+                *cls.library.riko_start_chain_fixture.argtypes, ctypes.POINTER(TlsInput), ctypes.c_size_t, ctypes.POINTER(CrtImage),
             ]
             cls.library.riko_start_static_tls_chain_fixture.restype = ctypes.c_uint32
         cls.library.riko_fixture_factory_export.argtypes = []
@@ -384,7 +395,8 @@ class NativeGateway(unittest.TestCase):
             dlls = (ModuleInitializer * 1)(ModuleInitializer(*fixtures[0]))
             base, entry, callbacks, count, rva, size = fixtures[1]
             inputs = (TlsInput * 2)(*tls_inputs)
-            args = (base, entry, callbacks, count, FILE_HOST(), rva, size, dlls, len(dlls), inputs, len(inputs))
+            crt = (CrtImage * 2)(CrtImage(0x1000, 0x200, 0x2000, 0), CrtImage(0x1000, 0x200, 0x2000, 0))
+            args = (base, entry, callbacks, count, FILE_HOST(), rva, size, dlls, len(dlls), inputs, len(inputs), crt)
             self.assertEqual(self.library.riko_start_static_tls_chain_fixture(*args), int.from_bytes(b"seed", "little"))
             inputs[1].slot = inputs[0].slot
             self.assertEqual(self.library.riko_start_static_tls_chain_fixture(*args), 0x80070057)
@@ -501,6 +513,11 @@ class NativeGateway(unittest.TestCase):
                     output = ctypes.string_at(base + 0x2340, 32)
                     bad_pointer, no_interface, rejected, factory, file = struct.unpack("<IIQQQ", output)
                     self.assertEqual((bad_pointer, no_interface, rejected), (E_INVALIDARG, 0x80004002, 0))
+                    unknown, query_rc, release_count, bad_size, configured, late = struct.unpack(
+                        "<QIIIII", ctypes.string_at(base + 0x22c8, 28),
+                    )
+                    self.assertEqual((unknown, query_rc, release_count), (factory, S_OK, 1))
+                    self.assertEqual((bad_size, configured, late), (E_INVALIDARG, S_OK, 0x80004005))
                     self.assertTrue(factory and file)
                     self.assertEqual(ctypes.c_uint32.from_address(base + 0x2370).value, 1)
                     if physical:
@@ -680,6 +697,108 @@ class NativeGateway(unittest.TestCase):
             self.assertEqual(ctypes.c_uint32.from_address(base + 0x2340).value, 21)
             self.assertEqual(ctypes.c_uint32.from_address(dll_base + 0x2340).value, 1)
             self.assertEqual(ctypes.c_int32.from_address(dll_base + 0x236c).value, 0)
+
+    def test_mapped_crt_pointer_encoding_roundtrips_null_and_function(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "pointer.exe"
+            path.write_bytes(make_pointer_fixture(POINTER_SYMBOLS))
+            image, mapped = map_image(path)
+            exports = win32_bindings(self.library.riko_win32_export)
+            bindings = resolve_imports(image.imports, exports)
+            check_code_targets(image, image.entry)
+            callbacks = (ctypes.c_size_t * 0)()
+            with load_fixture(image, mapped, lambda base: patch_image(mapped, image, base, bindings)) as base:
+                self.assertEqual(self.library.riko_start_mapped_fixture(
+                    base, image.entry, callbacks, 0, FILE_HOST(), 0x2000, 0xa00,
+                ), 0)
+                enc_null, null, enc_function, function = struct.unpack("<4Q", ctypes.string_at(base + 0x2340, 32))
+                self.assertEqual((null, function), (0, base + 0x1080))
+                self.assertNotEqual(enc_null, 0)
+                self.assertNotEqual(enc_null, enc_function)
+
+    def test_mapped_crt_processor_queries_use_the_host_capabilities(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "processor.exe"
+            path.write_bytes(make_processor_fixture((*PROCESSOR_SYMBOLS, CURRENT_PROCESS_SYMBOL)))
+            image, mapped = map_image(path)
+            check_code_targets(image, image.entry)
+            exports = win32_bindings(self.library.riko_win32_export)
+            bindings = resolve_imports(image.imports, exports)
+            callbacks = (ctypes.c_size_t * 0)()
+            with load_fixture(image, mapped, lambda base: patch_image(mapped, image, base, bindings)) as base:
+                self.assertEqual(self.library.riko_start_mapped_fixture(
+                    base, image.entry, callbacks, 0, FILE_HOST(), 0x2000, 0xa00,
+                ), 0)
+                expected_avx2 = (int(ctypes.WinDLL("kernel32").IsProcessorFeaturePresent(40))
+                                 if sys.platform == "win32" else
+                                 int("avx2" in Path("/proc/cpuinfo").read_text().split()))
+                self.assertEqual(struct.unpack("<Q5I", ctypes.string_at(base + 0x2340, 28)), (
+                    (1 << 64) - 2, 0, os.getpid(), 1, expected_avx2, 0,
+                ))
+
+    def test_mapped_crt_chain_exposes_both_module_headers(self):
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            root = Path(directory)
+            path = root / "dependency.dll"
+            path.write_bytes(make_export_library())
+            dll, dll_map = map_library(path)
+            dll_base = stack.enter_context(load_fixture(
+                dll, dll_map, lambda base: patch_image(dll_map, dll, base, ()),
+            ))
+            path = root / "test.exe"
+            path.write_bytes(make_module_unwind_fixture((UNWIND_PC,)))
+            exe, mapped = map_image(path)
+            check_code_targets(exe, exe.entry)
+            exports = win32_bindings(self.library.riko_win32_export, unwind=True)
+            bindings = resolve_imports(exe.imports, exports)
+
+            def prepare(base):
+                patch_image(mapped, exe, base, bindings)
+                struct.pack_into("<QQ", mapped, 0x2320, dll_base + 0x1060, 1)
+
+            base = stack.enter_context(load_fixture(exe, mapped, prepare))
+            callbacks = (ctypes.c_size_t * 0)()
+            dlls = (ModuleInitializer * 1)(ModuleInitializer(dll_base, dll.entry, callbacks, 0, 0x2000, 0x200))
+            images = (CrtImage * 2)(CrtImage(0x1000, 0x200, 0, 0, exe.size),
+                                     CrtImage(0x1000, 0x200, 0, 0, dll.size))
+            self.assertEqual(self.library.riko_start_crt_chain_fixture(
+                base, exe.entry, callbacks, 0, FILE_HOST(), 0x2000, 0xa00, dlls, 1, images,
+            ), 0)
+            self.assertEqual(struct.unpack("<6Q", ctypes.string_at(base + 0x2340, 48)),
+                             (base, base, dll_base, dll_base, 0, 0))
+
+    def test_mapped_language_handler_receives_search_and_unwind_context(self):
+        from runtime.amd64_unwind import resolve_unwind_chain
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "seh.exe"
+            path.write_bytes(make_language_handler_fixture())
+            image, mapped = map_image(path)
+            function = struct.unpack_from("<III", mapped, image.unwind_rva)
+            chain = resolve_unwind_chain(function, lambda at, size: mapped[at:at + size],
+                                         lambda begin, end: check_code_targets(image, begin, end - 1))
+            self.assertEqual(chain.handler_flags, 3)
+            check_code_targets(image, 0x10c0)
+            with load_fixture(image, mapped, lambda base: patch_image(mapped, image, base, ())) as base:
+                frame = (ctypes.c_uint64 * 16)()
+                args = HandlerInput(base, image.size, base + 0x1000, base + 0x1200,
+                                    base + chain.handler_rva, base + chain.handler_data_rva,
+                                    base + image.unwind_rva, base + image.entry,
+                                    ctypes.addressof(frame), 0xe0000001, 0)
+                call = self.library.riko_call_language_handler_fixture
+                for flags in (0, 2):
+                    args.flags = flags
+                    self.assertEqual(call(ctypes.byref(args)), 1)
+                    state = ctypes.string_at(base + 0x2340, 28)
+                    self.assertEqual(struct.unpack("<I4xQQI", state), (
+                        flags, ctypes.addressof(frame), base + image.entry, 0x52494b4f,
+                    ))
+                args.handler = base + 0x10c0
+                for flags, result in ((0, 0), (1, 0xc0000025), (2, 0xc0000026)):
+                    args.flags = flags
+                    self.assertEqual(call(ctypes.byref(args)), result)
+                args.handler = base + 0x2340
+                self.assertEqual(call(ctypes.byref(args)), E_INVALIDARG)
 
     def test_native_unwind_lookup_finds_only_owned_function_ranges(self):
         for unsorted in (False, True):

@@ -59,6 +59,17 @@ VMEM_QUERY_SYMBOL = ("api-ms-win-core-memory-l1-1-0.dll", "VirtualQueryEx")
 CURRENT_PROCESS_SYMBOL = ("api-ms-win-core-processthreads-l1-1-0.dll", "GetCurrentProcess")
 
 
+PROCESSOR_SYMBOLS = (
+    ("api-ms-win-core-processthreads-l1-1-0.dll", "GetCurrentThread"),
+    ("api-ms-win-core-processthreads-l1-1-0.dll", "GetProcessId"),
+    ("api-ms-win-core-processthreads-l1-1-1.dll", "IsProcessorFeaturePresent"),
+)
+
+
+POINTER_SYMBOLS = tuple(("api-ms-win-core-util-l1-1-0.dll", name)
+                        for name in ("EncodePointer", "DecodePointer"))
+
+
 CRT_RUNTIME_API = "api-ms-win-crt-runtime-l1-1-0.dll"
 CRT_HEAP_API = "api-ms-win-crt-heap-l1-1-0.dll"
 CRT_SYMBOLS = (
@@ -88,6 +99,7 @@ CRT_EXIT_SYMBOLS = tuple((CRT_RUNTIME_API, name) for name in (
 ))
 
 
+UNWIND_PC = ("api-ms-win-core-rtlsupport-l1-1-0.dll", "RtlPcToFileHeader")
 UNWIND_LOOKUP = ("api-ms-win-core-rtlsupport-l1-1-0.dll", "RtlLookupFunctionEntry")
 
 
@@ -128,7 +140,7 @@ SYNC_SYMBOLS = tuple(("api-ms-win-core-synch-l1-1-0.dll", name) for name in (
 
 
 CONDITION_SYMBOLS = tuple(("api-ms-win-core-synch-l1-2-0.dll", name) for name in (
-    "InitializeConditionVariable", "SleepConditionVariableCS", "WakeConditionVariable", "WakeAllConditionVariable",
+    "InitializeConditionVariable", "SleepConditionVariableCS", "WakeConditionVariable", "IsProcessorFeaturePresent", "WakeAllConditionVariable",
 ))
 
 
@@ -145,17 +157,17 @@ _KERNEL32_EXPORTS = frozenset({
     "GetSystemTimeAsFileTime", "QueryPerformanceCounter", "CreateFileW", "ReadFile", "CloseHandle",
     "GetModuleHandleW", "GetProcAddress", "RtlLookupFunctionEntry",
     "InitializeCriticalSection", "EnterCriticalSection", "LeaveCriticalSection", "DeleteCriticalSection",
-    "WakeAllConditionVariable", "AcquireSRWLockExclusive", "ReleaseSRWLockExclusive",
+    "IsProcessorFeaturePresent", "WakeAllConditionVariable", "AcquireSRWLockExclusive", "ReleaseSRWLockExclusive",
     "SleepConditionVariableSRW",
 })
 NATIVE_ALIASES = {("kernel32.dll", key[1]): key
-                  for key in WIN32_SYMBOLS + TIME_SYMBOLS + FILE_SYMBOLS + MODULE_SYMBOLS + SYNC_SYMBOLS + CONDITION_SYMBOLS + SRW_SYMBOLS
-                  + (CURRENT_PROCESS_SYMBOL, UNWIND_LOOKUP) if key[1] in _KERNEL32_EXPORTS}
+                  for key in WIN32_SYMBOLS + TIME_SYMBOLS + FILE_SYMBOLS + MODULE_SYMBOLS + SYNC_SYMBOLS + CONDITION_SYMBOLS + SRW_SYMBOLS + PROCESSOR_SYMBOLS
+                  + (CURRENT_PROCESS_SYMBOL, UNWIND_LOOKUP, UNWIND_PC) if key[1] in _KERNEL32_EXPORTS}
 
 
 KNOWN_NATIVE_IMPORTS = frozenset(
     WIN32_SYMBOLS + FILE_SYMBOLS + THREAD_SYMBOLS + TIME_SYMBOLS + XMEM_SYMBOLS
-    + VMEM_SYMBOLS + PHYSICAL_SYMBOLS + CRT_SYMBOLS + CRT_EXIT_SYMBOLS + CRT_MATH_SYMBOLS + CRT_TRIG_SYMBOLS + CRT_LOG_REMAINDER_SYMBOLS + CRT_CTYPE_SYMBOLS + MODULE_SYMBOLS + SYNC_SYMBOLS + CONDITION_SYMBOLS + SRW_SYMBOLS + WIN32_CLOCK_SYMBOLS + PROCESS_SYMBOLS + (VMEM_QUERY_SYMBOL, CURRENT_PROCESS_SYMBOL, UNWIND_LOOKUP)
+    + VMEM_SYMBOLS + PHYSICAL_SYMBOLS + CRT_SYMBOLS + CRT_EXIT_SYMBOLS + CRT_MATH_SYMBOLS + CRT_TRIG_SYMBOLS + CRT_LOG_REMAINDER_SYMBOLS + CRT_CTYPE_SYMBOLS + MODULE_SYMBOLS + SYNC_SYMBOLS + CONDITION_SYMBOLS + SRW_SYMBOLS + PROCESSOR_SYMBOLS + POINTER_SYMBOLS + WIN32_CLOCK_SYMBOLS + PROCESS_SYMBOLS + (VMEM_QUERY_SYMBOL, CURRENT_PROCESS_SYMBOL, UNWIND_LOOKUP, UNWIND_PC)
 ) | NATIVE_ALIASES.keys()
 FIXTURE_ONLY_IMPORTS = frozenset({("xcrdapi.dll", "DStorageGetFactory")})
 
@@ -163,7 +175,7 @@ FIXTURE_ONLY_IMPORTS = frozenset({("xcrdapi.dll", "DStorageGetFactory")})
 def win32_bindings(lookup, *, files=False, thread=False, xmem=False, vmem=False, crt=False, unwind=False, modules=False, sync=False):
     """Convert the native export IDs into named IAT targets."""
     bindings = {}
-    groups = [(1, WIN32_SYMBOLS), (19, TIME_SYMBOLS), (29, (CURRENT_PROCESS_SYMBOL,)), (55, WIN32_CLOCK_SYMBOLS)]
+    groups = [(1, WIN32_SYMBOLS), (19, TIME_SYMBOLS), (29, (CURRENT_PROCESS_SYMBOL,)), (55, WIN32_CLOCK_SYMBOLS), (120, PROCESSOR_SYMBOLS), (123, POINTER_SYMBOLS)]
     if files:
         groups.append((7, FILE_SYMBOLS))
     if thread:
@@ -175,7 +187,7 @@ def win32_bindings(lookup, *, files=False, thread=False, xmem=False, vmem=False,
     if crt:
         groups.extend(((30, CRT_SYMBOLS), (41, CRT_MATH_SYMBOLS), (57, PROCESS_SYMBOLS), (64, CRT_CTYPE_SYMBOLS), (84, CRT_EXIT_SYMBOLS), (128, CRT_TRIG_SYMBOLS), (143, CRT_LOG_REMAINDER_SYMBOLS)))
     if unwind:
-        groups.append((37, (UNWIND_LOOKUP,)))
+        groups.extend(((37, (UNWIND_LOOKUP,)), (119, (UNWIND_PC,))))
     if modules:
         groups.append((38, MODULE_SYMBOLS))
     if sync:

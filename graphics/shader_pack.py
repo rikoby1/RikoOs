@@ -9,6 +9,7 @@ import struct
 from runtime.stream import StreamError, inflate_exact
 
 from .rdna2_scalar import UnsupportedInstruction, lower
+from .rdna2_wave import COMPUTE_SHADER
 from .shader_container import MAX_CONTAINER, ShaderFormatError, extract_native_stages
 
 PREFIX_LIMIT = 8 * 1024 * 1024
@@ -76,6 +77,9 @@ def summarize(path, limit=16):
         for stage in stages:
             stats["native_stages"] += 1
             stats[f"wave{stage.wave_size}"] += 1
+            stats[f"dxil_kind_{stage.shader_kind}"] += 1
+            if stage.shader_kind == COMPUTE_SHADER and stage.wave_size == 64:
+                stats["wave64_compute_stages"] += 1
             try:
                 lower(stage.code)
                 stats["supported_scalar_stages"] += 1

@@ -4,6 +4,12 @@ use std::mem::{align_of, size_of};
 
 use super::native_win32;
 
+std::arch::global_asm!(include_str!("capture_context_amd64.s"));
+
+extern "win64" {
+    fn riko_capture_guest_context(context: *mut Context);
+}
+
 const ENTRY_SIZE: usize = size_of::<RuntimeFunction>();
 const MAX_ENTRIES: usize = 1_048_576;
 
@@ -130,6 +136,14 @@ extern "win64" fn pc_to_file_header(pc: usize, out_image_base: usize) -> usize {
     base
 }
 
+fn function_for(pc: usize) -> Option<(FunctionTable, usize)> {
+    let table = module_for(pc).filter(|table| table.count != 0)?;
+    let entries = unsafe { table.entries() };
+    let offset = u32::try_from(pc - table.image_base).ok()?;
+    let index = entries.partition_point(|entry| entry.begin <= offset).checked_sub(1)?;
+    (offset < entries[index].end).then_some((table, table.address + index * ENTRY_SIZE))
+}
+
 extern "win64" fn lookup(pc: usize, out_image_base: usize, history: usize) -> usize {
     if history != 0 {
         native_win32::set_last_error(50);
@@ -139,22 +153,55 @@ extern "win64" fn lookup(pc: usize, out_image_base: usize, history: usize) -> us
         native_win32::set_last_error(998);
         return 0;
     }
-    let Some(table) = module_for(pc).filter(|table| table.count != 0) else {
+    let Some((table, function)) = function_for(pc) else {
         return 0;
     };
-    let entries = unsafe { table.entries() };
-    let Some(offset) = pc
-        .checked_sub(table.image_base)
-        .and_then(|offset| u32::try_from(offset).ok())
-    else {
-        return 0;
-    };
-    let boundary = entries.partition_point(|entry| entry.begin <= offset);
-    if boundary == 0 || offset >= entries[boundary - 1].end {
+    unsafe { std::ptr::write_unaligned(out_image_base as *mut usize, table.image_base) };
+    function
+}
+
+extern "win64" fn virtual_unwind(
+    handler_type: u32,
+    image_base: usize,
+    control_pc: usize,
+    function: usize,
+    context: usize,
+    handler_data: usize,
+    establisher: usize,
+    context_pointers: usize,
+) -> usize {
+    if handler_type > 2 || context_pointers != 0 {
+        native_win32::set_last_error(50);
         return 0;
     }
-    unsafe { std::ptr::write_unaligned(out_image_base as *mut usize, table.image_base) };
-    table.address + (boundary - 1) * ENTRY_SIZE
+    if context % 16 != 0
+        || !native_win32::writable(context, size_of::<Context>())
+        || !native_win32::writable(handler_data, 8)
+        || !native_win32::writable(establisher, 8)
+    {
+        native_win32::set_last_error(998);
+        return 0;
+    }
+    let context_end = context + size_of::<Context>();
+    if (context < handler_data + 8 && handler_data < context_end)
+        || (context < establisher + 8 && establisher < context_end)
+        || handler_data.abs_diff(establisher) < 8
+    {
+        native_win32::set_last_error(87);
+        return 0;
+    }
+    if !function_for(control_pc).is_some_and(|(table, entry)| {
+        table.image_base == image_base && entry == function
+    }) {
+        native_win32::set_last_error(87);
+        return 0;
+    }
+    super::native_host::invoke(
+        173,
+        &[handler_type.into(), image_base as u64, control_pc as u64, function as u64,
+          context as u64, handler_data as u64, establisher as u64, context_pointers as u64],
+        0,
+    ) as usize
 }
 
 #[repr(C)]
@@ -172,6 +219,8 @@ pub struct HandlerInput {
     pub flags: u32,
     pub argument_count: u32,
     pub arguments: [usize; 15],
+    pub exception_context: *const Context,
+    pub frame_context: *const Context,
 }
 
 #[repr(C)]
@@ -186,7 +235,8 @@ struct ExceptionRecord {
 }
 
 #[repr(C, align(16))]
-struct Context {
+#[derive(Clone)]
+pub struct Context {
     bytes: [u8; 1232],
 }
 
@@ -212,7 +262,8 @@ const _: () = {
 
 /// # Safety
 /// This is an invocation boundary for sealed synthetic code. A caller must
-/// validate the handler entry and all referenced mapped data before calling.
+/// validate code and metadata targets. Both context pointers must be readable
+/// for a complete CONTEXT and naturally aligned for its layout.
 pub unsafe fn call_handler_fixture(input: &HandlerInput) -> u32 {
     const INVALID: u32 = 0x8007_0057;
     const BAD_DISPOSITION: u32 = 0xc000_0026;
@@ -239,28 +290,50 @@ pub unsafe fn call_handler_fixture(input: &HandlerInput) -> u32 {
         return INVALID;
     }
 
+    if input.exception_context.align_offset(16) != 0 || input.frame_context.align_offset(16) != 0 {
+        return INVALID;
+    }
+    let (Some(exception), Some(current)) = (unsafe { input.exception_context.as_ref() },
+                                             unsafe { input.frame_context.as_ref() }) else {
+        return INVALID;
+    };
+    let address = |ctx: &Context| usize::from_le_bytes(ctx.bytes[248..256].try_into().unwrap());
+    let valid = |ctx: &Context| {
+        let flags = u32::from_le_bytes(ctx.bytes[48..52].try_into().unwrap());
+        flags & 0x0010_0001 == 0x0010_0001
+            && address(ctx) != 0
+            && ctx.bytes[152..160] != [0; 8]
+    };
+    if !valid(exception) || !valid(current) || address(current) != input.control_pc {
+        return INVALID;
+    }
+
     let mut record = ExceptionRecord {
         code: input.code,
         flags: input.flags,
         nested: 0,
-        address: input.control_pc,
+        address: address(exception),
         argument_count: input.argument_count,
         padding: 0,
         arguments: [0; 15],
     };
     let count = input.argument_count as usize;
     record.arguments[..count].copy_from_slice(&input.arguments[..count]);
-    let mut context = Context { bytes: [0; 1232] };
-    context.bytes[48..52].copy_from_slice(&0x0010_0001u32.to_le_bytes()); // CONTEXT_CONTROL
-    context.bytes[152..160].copy_from_slice(&input.frame.to_le_bytes()); // RSP
-    context.bytes[248..256].copy_from_slice(&input.control_pc.to_le_bytes()); // RIP
+    let mut exception_context = exception.clone();
+    let mut frame_context = current.clone();
+    let dispatcher_context = std::ptr::addr_of_mut!(frame_context);
+    let active_context = if input.flags & 2 == 0 {
+        std::ptr::addr_of_mut!(exception_context)
+    } else {
+        dispatcher_context
+    };
     let mut dispatcher = DispatcherContext {
         control_pc: input.control_pc,
         image_base: input.image_base,
         function_entry: input.function_entry,
         establisher_frame: input.frame,
         target_pc: 0,
-        context: &mut context,
+        context: dispatcher_context,
         handler: input.handler,
         handler_data: input.handler_data,
         history_table: 0,
@@ -273,7 +346,7 @@ pub unsafe fn call_handler_fixture(input: &HandlerInput) -> u32 {
         *mut Context,
         *mut DispatcherContext,
     ) -> u32 = unsafe { std::mem::transmute(input.handler) };
-    let result = unsafe { handler(&mut record, input.frame, &mut context, &mut dispatcher) };
+    let result = unsafe { handler(&mut record, input.frame, active_context, &mut dispatcher) };
     match result {
         1 => 1, // ExceptionContinueSearch.
         0 if input.flags & 2 != 0 => BAD_DISPOSITION,
@@ -286,6 +359,8 @@ pub unsafe fn call_handler_fixture(input: &HandlerInput) -> u32 {
 pub fn address(id: u32) -> usize {
     match id {
         37 => lookup as extern "win64" fn(usize, usize, usize) -> usize as usize,
+        172 => riko_capture_guest_context as *const () as usize,
+        173 => virtual_unwind as *const () as usize,
         119 => pc_to_file_header as extern "win64" fn(usize, usize) -> usize as usize,
         _ => 0,
     }

@@ -292,12 +292,12 @@ def walk_guest_stack(initial, locate, *, stack_base, stack, max_frames=64):
         site = locate(current.rip)
         if site is None:
             raise ValueError("AMD64 stack contains a PC outside owned executable images")
-        read_stack = _stack_reader(stack_base, stack, current.rsp)
         if site.function is None:
+            read_stack = _stack_reader(stack_base, stack, current.rsp)
             caller = _restore_return(read_stack, current.rsp, dict(current.registers), dict(current.xmm))
             frames.append(GuestFrame(current, site.image_base, None, current.rsp))
         else:
-            caller, handler, establisher = _walk_function(current, site, read_stack, stack_base, stack)
+            caller, handler, establisher = unwind_guest_function(current, site, stack_base=stack_base, stack=stack)
             frames.append(GuestFrame(current, site.image_base, handler, establisher))
         if not current.rsp < caller.rsp <= stack_base + len(stack):
             raise ValueError("AMD64 stack walk failed to advance within the snapshot")
@@ -305,7 +305,8 @@ def walk_guest_stack(initial, locate, *, stack_base, stack, max_frames=64):
     return tuple(frames)
 
 
-def _walk_function(current, site, read_stack, stack_base, stack):
+def unwind_guest_function(current, site, *, stack_base, stack):
+    read_stack = _stack_reader(stack_base, stack, current.rsp)
     begin, end, _ = site.function
     rva = current.rip - site.image_base
     if not begin <= rva < end:

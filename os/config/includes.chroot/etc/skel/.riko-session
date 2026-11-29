@@ -1,11 +1,24 @@
 # Keep failsafe and other TTYs available for local diagnostics.
-if [ "$(tty)" = /dev/tty1 ] && [ -z "${DISPLAY:-}" ]; then
+(
+    [ "$(tty)" = /dev/tty1 ] && [ -z "${DISPLAY:-}" ] || exit 0
     case " $(cat /proc/cmdline) " in
-        *' riko.textmode=1 '*) ;;
-        *)
-            if ! startx /usr/bin/python3 /opt/riko/console.py -- :0 vt1 -keeptty -nolisten tcp; then
-                printf '%s\n' 'RikoOS graphics failed to start. The console remains available.' >&2
-            fi
-            ;;
+        *' riko.textmode=1 '*) exit 0 ;;
     esac
-fi
+
+    boot_id=$(cat /proc/sys/kernel/random/boot_id) || exit 0
+    case "$boot_id" in
+        ''|*[!0-9a-fA-F-]*) exit 0 ;;
+    esac
+    # The live home survives getty/PAM session restarts during the same boot.
+    # Record the attempt before X starts, including when the client exits cleanly.
+    attempts="$HOME/.cache/riko-xorg"
+    if ! (umask 077; mkdir -p -- "$attempts"); then
+        printf '%s\n' 'RikoOS could not record the graphics attempt. The console remains available.' >&2
+        exit 0
+    fi
+    (umask 077; mkdir -- "$attempts/$boot_id") 2>/dev/null || exit 0
+
+    if ! startx /usr/bin/python3 /opt/riko/console.py -- :0 vt1 -keeptty -nolisten tcp; then
+        printf '%s\n' 'RikoOS graphics failed to start. The console remains available.' >&2
+    fi
+)

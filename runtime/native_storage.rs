@@ -8,6 +8,8 @@ const E_PENDING: u32 = 0x8000_000a;
 const E_INVALIDARG: u32 = 0x8007_0057;
 const OPEN_FILE: u32 = 0x100;
 const CLOSE_FILE: u32 = 0x101;
+const DUPLICATE_ASSET_CALL: u32 = 0x102;
+const INVALID_HANDLE: usize = usize::MAX;
 const FILE_OFFSET: usize = 0x20;
 const MIB: u32 = 1024 * 1024;
 const FACTORY_X2: [u8; 16] = [
@@ -41,6 +43,7 @@ struct FileMethods {
     add_ref: extern "win64" fn(&File) -> u32,
     release: extern "win64" fn(&File) -> u32,
     close: extern "win64" fn(&File),
+    get_handle: extern "win64" fn(&File) -> usize,
 }
 
 extern "win64" fn add_ref(file: &File) -> u32 {
@@ -88,6 +91,15 @@ extern "win64" fn close_file(file: &File) {
     close_handle(file);
 }
 
+extern "win64" fn get_handle(file: &File) -> usize {
+    let handle = file.handle.get();
+    if handle == 0 {
+        super::native_win32::set_last_error(6);
+        return INVALID_HANDLE;
+    }
+    super::native_host::invoke(DUPLICATE_ASSET_CALL, &[handle.into()], u64::MAX) as usize
+}
+
 extern "win64" fn file_query(file: &File, iid: usize, out: usize) -> u32 {
     query_object(iid, out, FILE_X, ptr::from_ref(file) as usize, || {
         add_ref(file)
@@ -99,6 +111,7 @@ static FILE: FileMethods = FileMethods {
     add_ref,
     release,
     close: close_file,
+    get_handle,
 };
 
 #[repr(C)]
@@ -710,6 +723,7 @@ fn submit_fixture(factory: &Factory<'_>, request: &[u8; REQUEST_SIZE]) -> u32 {
 const _: () = {
     assert!(std::mem::offset_of!(FileMethods, release) == 0x10);
     assert!(std::mem::offset_of!(FileMethods, close) == 0x18);
+    assert!(std::mem::offset_of!(FileMethods, get_handle) == 0x20);
     assert!(std::mem::offset_of!(FactoryMethods, open_file) == 0x20);
     assert!(std::mem::offset_of!(QueueMethods, enqueue_request) == 0x18);
     assert!(std::mem::offset_of!(QueueMethods, enqueue_status) == 0x20);

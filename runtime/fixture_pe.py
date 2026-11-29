@@ -230,7 +230,7 @@ def _thread_entry(emit, relative, call):
 STORAGE_FACTORY_IMPORT = ("xcrdapi.dll", "DStorageGetFactory")
 
 
-def make_storage_fixture(physical_imports=(), *, explicit_close=False):
+def make_storage_fixture(physical_imports=(), *, explicit_close=False, file_imports=()):
     path = "D:\\fixture.bin\0".encode("utf-16-le")
     factory_x2 = bytes.fromhex("119d95625fd48448a0a3f7862ea243ae")
     iunknown = bytes.fromhex("0000000000000000c000000000000046")
@@ -241,7 +241,7 @@ def make_storage_fixture(physical_imports=(), *, explicit_close=False):
     def build(emit, relative, call):
         _storage_entry(emit, relative, call, physical=bool(physical_imports), explicit_close=explicit_close)
 
-    return _make_extended_fixture((STORAGE_FACTORY_IMPORT, *physical_imports),
+    return _make_extended_fixture((STORAGE_FACTORY_IMPORT, *physical_imports, *file_imports),
                                   path.ljust(0x40, b"\0") + identifiers, build, text_size=0x400)
 
 
@@ -329,6 +329,10 @@ def _storage_entry(emit, relative, call, *, physical, explicit_close):
         emit("48 8b 01 ff 10")
         relative("89 05", 0x2288 + (record - 0x2240) // 6)
 
+    if explicit_close:
+        relative("48 8b 0d", 0x2358)
+        emit("48 8b 01 ff 50 20")  # GetHandle creates a separately closable Win32 handle.
+        relative("48 89 05", 0x2210)
     relative("48 8b 05", 0x2358)
     relative("48 89 05", 0x23c0)  # Request source is the COM file pointer.
     relative("48 8b 0d", 0x2360)
@@ -346,8 +350,18 @@ def _storage_entry(emit, relative, call, *, physical, explicit_close):
             relative("48 8b 0d", 0x2358)
             emit("48 8b 01 ff 50 18")  # File.Close must complete pending work.
         relative("48 8b 0d", 0x2358)
+        emit("48 8b 01 ff 50 20")  # Closed COM object cannot issue another handle.
+        relative("48 89 05", 0x2228)
+        relative("48 8b 0d", 0x2358)
         emit("48 8b 01 ff 50 10")
         relative("89 05", 0x2370)
+        relative("48 8b 0d", 0x2210)
+        relative("48 8d 15", 0x2218)
+        call("GetFileSizeEx")  # Existing Win32 handle survives File.Close.
+        relative("89 05", 0x2220)
+        relative("48 8b 0d", 0x2210)
+        call("CloseHandle")
+        relative("89 05", 0x2224)
     else:
         relative("48 8b 0d", 0x2360)
         emit("48 8b 01 ff 50 30")  # Submit.
@@ -714,6 +728,55 @@ def make_module_unwind_fixture(imports):
     return _make_extended_fixture(imports, b"", entry)
 
 
+def make_virtual_unwind_fixture(unwind):
+    def entry(emit, relative, call):
+        emit("48 83 ec 48 b9 61 1e 00 00")
+        call("SetLastError")
+        emit("b9 01 00 00 00")
+        relative("48 8d 15", 0)
+        relative("4c 8d 05", 0x1145)
+        relative("4c 8d 0d", 0x3000)
+        for offset, output in ((0x20, 0x2500), (0x28, 0x2300), (0x30, 0x2308)):
+            relative("48 8d 05", output)
+            emit(f"48 89 44 24 {offset:02x}")
+        emit("48 c7 44 24 38 00 00 00 00")
+        call(unwind[1])
+        relative("48 89 05", 0x2310)
+        call("GetLastError")
+        relative("89 05", 0x2318)
+        emit("31 c0 48 83 c4 48 c3")
+
+    error_api = "api-ms-win-core-errorhandling-l1-1-0.dll"
+    errors = ((error_api, "GetLastError"), (error_api, "SetLastError"))
+    data = bytearray(_make_extended_fixture((unwind, *errors), bytes(40), entry))
+    struct.pack_into("<II", data, 0x98 + 112 + 3 * 8, 0x3000, 12)
+    pos = len(data) - 0x200
+    code = bytes.fromhex("48 83 ec 28 90 90 90 48 83 c4 28 c3")
+    data[0x340:0x340 + len(code)] = code
+    data[0x380:0x386] = bytes.fromhex("b8 01 00 00 00 c3")
+    struct.pack_into("<III", data, pos, 0x1140, 0x1140 + len(code), 0x3010)
+    data[pos + 0x10:pos + 0x18] = bytes((0x19, 4, 1, 0, 4, 0x42, 0, 0))
+    struct.pack_into("<II", data, pos + 0x18, 0x1180, 0x52494b4f)
+    return bytes(data)
+
+
+def make_capture_fixture(capture):
+    def entry(emit, relative, call):
+        emit("48 81 ec 28 05 00 00")  # Win64 shadow space and aligned CONTEXT
+        relative("48 89 25", 0x2380)  # Expected caller RSP
+        emit("48 8d 4c 24 20")  # RCX = CONTEXT
+        emit("48 b8 1a 2b 3c 4d 5e 6f 70 81 66 48 0f 6e d0")  # RAX and XMM2
+        emit("49 ba f1 e2 d3 c4 b5 a6 97 88 f9")  # R10 and carry
+        call(capture[1])
+        emit("48 8d 05 f9 ff ff ff")  # Expected return RIP
+        relative("48 89 05", 0x2388)
+        for index, offset in enumerate((48, 68, 120, 128, 152, 200, 248, 448, 456)):
+            emit("48 8b 84 24 " + struct.pack("<I", 0x20 + offset).hex(" "))
+            relative("48 89 05", 0x2390 + index * 8)
+        emit("31 c0 48 81 c4 28 05 00 00 c3")
+    return _make_extended_fixture((capture,), b"", entry)
+
+
 def make_language_handler_fixture():
     def entry(emit, relative, call):
         emit("31 c0 c3")
@@ -731,12 +794,16 @@ def make_language_handler_fixture():
         ("8b 41 04 89 05", 0x2340), ("48 89 15", 0x2348),
         ("49 8b 80 f8 00 00 00 48 89 05", 0x2350), ("49 8b 41 38 8b 00 89 05", 0x2358),
         ("8b 41 18 89 05", 0x235c), ("48 8b 41 20 48 89 05", 0x2360), ("8b 01 89 05", 0x2368),
+        ("48 8b 41 10 48 89 05", 0x2370),
+        ("49 8b 41 28 48 8b 80 f8 00 00 00 48 89 05", 0x2378),
+        ("49 8b 80 90 00 00 00 48 89 05", 0x2380),
+        ("41 8b 40 44 89 05", 0x2388),
     ):
         handler.extend(bytes.fromhex(opcode))
         handler.extend(struct.pack("<i", rva - (0x1080 + len(handler) + 4)))
     handler.extend(bytes.fromhex("b8 01 00 00 00 c3"))
     data[0x280:0x280 + len(handler)] = handler
-    data[0x2e0:0x2e3] = bytes.fromhex("31 c0 c3")  # Separate continuation disposition.
+    data[0x320:0x323] = bytes.fromhex("31 c0 c3")  # Separate continuation disposition.
     return bytes(data)
 
 

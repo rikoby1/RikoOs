@@ -164,7 +164,7 @@ pub extern "C" fn riko_win32_export(id: u32) -> usize {
         24..=25 | 28 => native_vmem::address(id),
         26..=27 => native_xmem::address(id),
         30..=36 | 84..=86 | 157..=158 => native_crt::address(id),
-        37 | 119 => native_unwind::address(id),
+        37 | 119 | 172..=173 => native_unwind::address(id),
         38..=40 => native_modules::address(id),
         41..=54 | 128..=151 => native_math::address(id),
         57..=63 | 171 => native_process::address(id),
@@ -634,6 +634,7 @@ pub unsafe extern "C" fn riko_call_language_handler_fixture(input: *const native
 /// immutable for the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn riko_start_unwind_fixture(
+    files: Option<native_host::HostCall>,
     base: usize,
     entry: usize,
     image_size: usize,
@@ -653,7 +654,7 @@ pub unsafe extern "C" fn riko_start_unwind_fixture(
                 entry,
                 no_callbacks.as_ptr(),
                 0,
-                None,
+                files,
                 writable_rva,
                 writable_size,
             )

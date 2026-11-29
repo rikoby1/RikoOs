@@ -1,7 +1,9 @@
 """Translate bounded Linux AMD64 fault snapshots for Win64 handler dispatch."""
 from dataclasses import dataclass, replace
+import struct
 
-from .amd64_unwind import EXCEPTION_HANDLER, TERMINATION_HANDLER, walk_guest_stack
+from .amd64_unwind import (Caller, EXCEPTION_HANDLER, TERMINATION_HANDLER,
+                           unwind_guest_function, walk_guest_stack)
 
 ACCESS_VIOLATION = 0xc0000005
 NONCONTINUABLE = 1
@@ -20,6 +22,58 @@ class ExceptionSnapshot:
     address: int
     flags: int = 0
     arguments: tuple[int, ...] = ()
+
+
+def pack_amd64_context(snapshot, *, eflags, cs, ss):
+    """Encode the available control, GPR and XMM fields for a Win64 handler."""
+    raw = bytearray(1232)
+    has_integer = all(register in snapshot.registers for register in range(16) if register != 4)
+    # Partial registers are useful to the walker but cannot be advertised as complete.
+    mask = 0x100001 | (2 if has_integer else 0)
+    struct.pack_into("<I", raw, 48, mask)
+    struct.pack_into("<H", raw, 56, cs)
+    struct.pack_into("<HI", raw, 66, ss, eflags)
+    struct.pack_into("<Q", raw, 248, snapshot.rip)
+    struct.pack_into("<Q", raw, 152, snapshot.rsp)
+    for register, value in snapshot.registers.items():
+        if type(register) is not int or not 0 <= register < 16:
+            raise ValueError("Invalid AMD64 context register index")
+        if register != 4:
+            struct.pack_into("<Q", raw, 120 + register * 8, value)
+    for register, value in snapshot.xmm.items():
+        if type(register) is not int or not 0 <= register < 16 or len(value) != 16:
+            raise ValueError("Invalid XMM context field")
+        offset = 416 + register * 16
+        raw[offset:offset + 16] = value
+    return bytes(raw)
+
+
+def virtual_unwind_snapshot(raw, site, *, handler_type, stack_base, stack):
+    """Unwind an owned Win64 CONTEXT and stack snapshot. Return new bytes and handler output."""
+    if len(raw) != 1232 or handler_type not in (0, EXCEPTION_HANDLER, TERMINATION_HANDLER):
+        raise ValueError("Unsupported AMD64 virtual unwind request")
+    flags, = struct.unpack_from("<I", raw, 48)
+    if flags & 0x100003 != 0x100003:
+        raise ValueError("Virtual unwind needs AMD64 control and integer state")
+    registers = dict(enumerate(struct.unpack_from("<16Q", raw, 120)))
+    rip, = struct.unpack_from("<Q", raw, 248)
+    xmm = {reg: bytes(raw[416 + 16 * reg:432 + 16 * reg]) for reg in range(6, 16)}
+    current = Caller(rip, registers[4], registers, xmm)
+    caller, handler, frame = unwind_guest_function(current, site, stack_base=stack_base, stack=stack)
+    if not current.rsp < caller.rsp <= stack_base + len(stack):
+        raise ValueError("Caller context is outside the owned stack snapshot")
+    if not flags & 8 and xmm != caller.xmm:
+        raise ValueError("Virtual unwind needs AMD64 floating-point state")
+    result = bytearray(raw)
+    for reg, value in caller.registers.items():
+        struct.pack_into("<Q", result, 120 + 8 * reg, value)
+    for reg, value in caller.xmm.items():
+        result[416 + 16 * reg:432 + 16 * reg] = value
+    struct.pack_into("<Q", result, 152, caller.rsp)
+    struct.pack_into("<Q", result, 248, caller.rip)
+    if handler and handler.handler_flags & handler_type:
+        return result, site.image_base + handler.handler_rva, site.image_base + handler.handler_data_rva, frame
+    return result, 0, 0, frame
 
 
 def linux_fault(signo, si_code, pc, *, address=None, trap=None, page_error=0):

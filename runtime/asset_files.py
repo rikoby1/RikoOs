@@ -1,15 +1,29 @@
 """Read-only host asset handles for the guest Win32 file ABI."""
 from contextlib import contextmanager
+from dataclasses import dataclass
 import os
 from pathlib import Path
 import stat
 from threading import Lock
+from typing import BinaryIO
 
 from .stream import MAX_REQUEST, read_file_at
 
 
 class InvalidAssetHandle(ValueError):
     pass
+
+
+@dataclass
+class _OpenAsset:
+    stream: BinaryIO
+    handles: int = 1
+
+
+@dataclass
+class _Cursor:
+    asset: _OpenAsset
+    offset: int = 0
 
 
 class OpenAssetSource:
@@ -23,8 +37,8 @@ class OpenAssetSource:
         if not 0 <= size <= MAX_REQUEST:
             raise ValueError("Asset read exceeds the host limit")
         try:
-            with self._assets._stream(self._handle) as stream:
-                return read_file_at(stream, offset, size)
+            with self._assets._cursor(self._handle) as cursor:
+                return read_file_at(cursor.asset.stream, offset, size)
         except InvalidAssetHandle as exc:
             raise OSError("Storage source handle was closed") from exc
 
@@ -98,46 +112,65 @@ class AssetFiles:
             except BaseException:
                 os.close(fd)
                 raise
-            handle = self._next_handle
-            self._next_handle += 1
-            self._files[handle] = stream
-            return handle
+            return self._register(_OpenAsset(stream))
+
+    def _register(self, asset):
+        handle = self._next_handle
+        self._next_handle += 1
+        self._files[handle] = _Cursor(asset)
+        return handle
 
     @contextmanager
-    def _stream(self, handle):
+    def _cursor(self, handle):
         with self._lock:
-            stream = self._files.get(handle)
-            if stream is None:
+            cursor = self._files.get(handle)
+            if cursor is None:
                 raise InvalidAssetHandle("Invalid asset handle")
-            yield stream
+            yield cursor
+
+    def duplicate(self, handle):
+        """Open a new logical reader of the exact file, even if its path changed."""
+        with self._cursor(handle) as cursor:
+            if len(self._files) >= self.max_handles:
+                raise OSError("Asset handle limit reached")
+            duplicate = self._register(cursor.asset)
+            cursor.asset.handles += 1
+            return duplicate
 
     def size(self, handle):
-        with self._stream(handle) as stream:
-            return os.fstat(stream.fileno()).st_size
+        with self._cursor(handle) as cursor:
+            return os.fstat(cursor.asset.stream.fileno()).st_size
 
     def storage_source(self, handle):
-        with self._stream(handle):
+        with self._cursor(handle):
             return OpenAssetSource(self, handle)
 
     def read(self, handle, size):
         if not 0 <= size <= MAX_REQUEST:
             raise ValueError("Asset read exceeds the host limit")
-        with self._stream(handle) as stream:
-            return stream.read(size)
+        with self._cursor(handle) as cursor:
+            stream = cursor.asset.stream
+            stream.seek(cursor.offset)
+            data = stream.read(size)
+            cursor.offset += len(data)
+            return data
 
     def seek(self, handle, offset, origin):
-        with self._stream(handle) as stream:
+        with self._cursor(handle) as cursor:
             if origin == os.SEEK_CUR:
-                offset += stream.tell()
+                offset += cursor.offset
             elif origin == os.SEEK_END:
-                offset += os.fstat(stream.fileno()).st_size
+                offset += os.fstat(cursor.asset.stream.fileno()).st_size
             elif origin != os.SEEK_SET:
                 raise ValueError("Invalid asset seek origin")
             if not 0 <= offset <= (1 << 63) - 1:
                 raise ValueError("Invalid asset file offset")
-            return stream.seek(offset)
+            cursor.offset = offset
+            return offset
 
     def close(self, handle):
-        with self._stream(handle) as stream:
+        with self._cursor(handle) as cursor:
             del self._files[handle]
-            stream.close()
+            cursor.asset.handles -= 1
+            if not cursor.asset.handles:
+                cursor.asset.stream.close()

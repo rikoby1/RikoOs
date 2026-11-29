@@ -29,6 +29,23 @@ class AssetFilesTests(unittest.TestCase):
         self.assertEqual(self.mount.read(right, 1), b"a")
         self.assertEqual(self.asset.read_bytes(), b"abcdef")
 
+    def test_duplicate_preserves_identity_and_has_an_independent_cursor(self):
+        with self.asset.open("rb") as original:
+            handle = self.mount.open(r"D:\World\Saha.rpf")
+            try:
+                self.assertEqual(self.mount.read(handle, 2), b"ab")
+                alias = self.mount.duplicate(handle)
+                self.addCleanup(self.mount.close, alias)
+                with self.assertRaises(OSError):
+                    self.mount.duplicate(handle)
+                self.assertEqual(self.mount.read(alias, 1), b"a")
+                self.assertEqual(self.mount.read(handle, 2), b"cd")
+                self.assertEqual(self.mount.storage_source(handle).read_at(3, 2), b"de")
+            finally:
+                self.mount.close(handle)
+            self.assertEqual(self.mount.read(alias, 2), b"bc")
+            self.assertEqual(original.read(), b"abcdef")
+
     def test_deny_traversal_and_other_root(self):
         for path in (r"C:\Windows\system.ini", r"D:\World\..\private.bin",
                      r"D:\World\Saha.rpf:stream", "D:World/Saha.rpf", r"\\server\share"):

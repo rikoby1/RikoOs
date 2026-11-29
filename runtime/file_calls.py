@@ -4,6 +4,7 @@ import struct
 from .asset_files import InvalidAssetHandle
 from .stream import MAX_REQUEST
 
+DUPLICATE_ASSET_CALL = 0x102
 FILE_API = "api-ms-win-core-file-l1-1-0.dll"
 HANDLE_API = "api-ms-win-core-handle-l1-1-0.dll"
 INVALID_HANDLE = (1 << 64) - 1
@@ -122,6 +123,13 @@ class FileCalls:
         except (ValueError, OSError) as exc:
             return self._failure(exc)
         return 1
+
+    def duplicate_asset(self, handle):
+        try:
+            return self.assets.duplicate(handle)
+        except (ValueError, OSError) as exc:
+            self._failure(exc)
+            return INVALID_HANDLE
 
     def close(self, handle):
         try:

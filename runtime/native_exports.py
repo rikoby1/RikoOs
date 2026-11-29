@@ -118,6 +118,8 @@ CRT_PROCESS_EXIT = tuple((CRT_RUNTIME_API, name) for name in ("_crt_atexit", "_s
 
 
 UNWIND_PC = ("api-ms-win-core-rtlsupport-l1-1-0.dll", "RtlPcToFileHeader")
+UNWIND_VIRTUAL = ("api-ms-win-core-rtlsupport-l1-1-0.dll", "RtlVirtualUnwind")
+UNWIND_CAPTURE = ("api-ms-win-core-rtlsupport-l1-1-0.dll", "RtlCaptureContext")
 UNWIND_LOOKUP = ("api-ms-win-core-rtlsupport-l1-1-0.dll", "RtlLookupFunctionEntry")
 
 
@@ -186,21 +188,21 @@ _KERNEL32_EXPORTS = frozenset({
     "GetModuleHandleW", "GetProcAddress", "RtlLookupFunctionEntry",
     "InitializeCriticalSection", "EnterCriticalSection", "LeaveCriticalSection", "DeleteCriticalSection",
     "IsProcessorFeaturePresent", "WakeAllConditionVariable", "AcquireSRWLockExclusive", "ReleaseSRWLockExclusive",
-    "SetUnhandledExceptionFilter", "SleepConditionVariableSRW",
+    "SetUnhandledExceptionFilter", "SleepConditionVariableSRW", "RtlCaptureContext",
 })
 NATIVE_ALIASES = {("kernel32.dll", key[1]): key
                   for key in WIN32_SYMBOLS + TIME_SYMBOLS + FILE_SYMBOLS + MODULE_SYMBOLS + SYNC_SYMBOLS + CONDITION_SYMBOLS + SRW_SYMBOLS + PROCESSOR_SYMBOLS + EXCEPTION_STARTUP_SYMBOLS
-                  + (CURRENT_PROCESS_SYMBOL, UNWIND_LOOKUP, UNWIND_PC) if key[1] in _KERNEL32_EXPORTS}
+                  + (CURRENT_PROCESS_SYMBOL, UNWIND_LOOKUP, UNWIND_PC, UNWIND_CAPTURE) if key[1] in _KERNEL32_EXPORTS}
 
 
 KNOWN_NATIVE_IMPORTS = frozenset(
     WIN32_SYMBOLS + FILE_SYMBOLS + THREAD_SYMBOLS + TIME_SYMBOLS + XMEM_SYMBOLS
-    + VMEM_SYMBOLS + PHYSICAL_SYMBOLS + CRT_SYMBOLS + CRT_EXIT_SYMBOLS + CRT_PROCESS_EXIT + CRT_MATH_SYMBOLS + CRT_TRIG_SYMBOLS + CRT_LOG_REMAINDER_SYMBOLS + CRT_CTYPE_SYMBOLS + CRT_STRING_SYMBOLS + MODULE_SYMBOLS + SYNC_SYMBOLS + CONDITION_SYMBOLS + SRW_SYMBOLS + PROCESSOR_SYMBOLS + EXCEPTION_STARTUP_SYMBOLS + POINTER_SYMBOLS + CALENDAR_SYMBOLS + WIN32_CLOCK_SYMBOLS + PROCESS_SYMBOLS + (VMEM_QUERY_SYMBOL, CURRENT_PROCESS_SYMBOL, UNWIND_LOOKUP, UNWIND_PC, WINMAIN_COMMAND_LINE)
+    + VMEM_SYMBOLS + PHYSICAL_SYMBOLS + CRT_SYMBOLS + CRT_EXIT_SYMBOLS + CRT_PROCESS_EXIT + CRT_MATH_SYMBOLS + CRT_TRIG_SYMBOLS + CRT_LOG_REMAINDER_SYMBOLS + CRT_CTYPE_SYMBOLS + CRT_STRING_SYMBOLS + MODULE_SYMBOLS + SYNC_SYMBOLS + CONDITION_SYMBOLS + SRW_SYMBOLS + PROCESSOR_SYMBOLS + EXCEPTION_STARTUP_SYMBOLS + POINTER_SYMBOLS + CALENDAR_SYMBOLS + WIN32_CLOCK_SYMBOLS + PROCESS_SYMBOLS + (VMEM_QUERY_SYMBOL, CURRENT_PROCESS_SYMBOL, UNWIND_LOOKUP, UNWIND_PC, UNWIND_CAPTURE, WINMAIN_COMMAND_LINE)
 ) | NATIVE_ALIASES.keys()
 FIXTURE_ONLY_IMPORTS = frozenset({("xcrdapi.dll", "DStorageGetFactory")})
 
 
-def win32_bindings(lookup, *, files=False, thread=False, xmem=False, vmem=False, crt=False, unwind=False, modules=False, sync=False):
+def win32_bindings(lookup, *, files=False, thread=False, xmem=False, vmem=False, crt=False, unwind=False, modules=False, sync=False, unwind_snapshot=False):
     """Convert the native export IDs into named IAT targets."""
     bindings = {}
     groups = [(1, WIN32_SYMBOLS), (19, TIME_SYMBOLS), (29, (CURRENT_PROCESS_SYMBOL,)), (55, WIN32_CLOCK_SYMBOLS), (120, PROCESSOR_SYMBOLS), (123, POINTER_SYMBOLS), (152, CALENDAR_SYMBOLS), (159, EXCEPTION_STARTUP_SYMBOLS)]
@@ -215,7 +217,9 @@ def win32_bindings(lookup, *, files=False, thread=False, xmem=False, vmem=False,
     if crt:
         groups.extend(((30, CRT_SYMBOLS), (41, CRT_MATH_SYMBOLS), (57, PROCESS_SYMBOLS), (64, CRT_CTYPE_SYMBOLS), (84, CRT_EXIT_SYMBOLS), (128, CRT_TRIG_SYMBOLS), (143, CRT_LOG_REMAINDER_SYMBOLS), (157, CRT_PROCESS_EXIT), (161, CRT_STRING_SYMBOLS), (171, (WINMAIN_COMMAND_LINE,))))
     if unwind:
-        groups.extend(((37, (UNWIND_LOOKUP,)), (119, (UNWIND_PC,))))
+        groups.extend(((37, (UNWIND_LOOKUP,)), (119, (UNWIND_PC,)), (172, (UNWIND_CAPTURE,))))
+    if unwind_snapshot:
+        groups.append((173, (UNWIND_VIRTUAL,)))
     if modules:
         groups.append((38, MODULE_SYMBOLS))
     if sync:

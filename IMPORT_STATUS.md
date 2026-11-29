@@ -7,14 +7,14 @@ Scarlett EXE ve yanındaki yedi AMD64 DLL salt okunur incelendi. Ölçüm import
 | Durum | Doğrudan EXE | Bağlı DLL zinciri |
 | --- | ---: | ---: |
 | Toplam import kaydı | 587 | 599 |
-| Native prototipte doğrudan ad eşleşmesi | 103 | 183 |
-| Açık Kernel32 sağlayıcı eşlemesi | 0 | 22 |
+| Native prototipte doğrudan ad eşleşmesi | 104 | 188 |
+| Açık Kernel32 sağlayıcı eşlemesi | 0 | 23 |
 | Bitişik DLL'de doğrulanan export adı veya ordinal | 206 | 100 |
 | FactoryX2 ve staging doğrulandı, kapsam kısmi | 1 | 0 |
-| Eksik sağlayıcı veya işlev | 277 | 294 |
+| Eksik sağlayıcı veya işlev | 276 | 288 |
 | Gerçek oyun çalışırken doğrulanan uyumluluk | 0 | 0 |
 
-The ten CRT memory and string providers reduce missing records from 284 to 278 directly and 299 to 294 in the DLL chain. Three direct and six transitive records moved from adjacent exports to native candidates. The WinMain command-line provider removes one further direct gap. The 103 native and 206 adjacent names give 309 direct static candidates. The title EXE and DLL initializers have yet to run.
+The ten CRT memory and string providers reduce missing records from 284 to 278 directly and 299 to 294 in the DLL chain. Three direct and six transitive records moved from adjacent exports to native candidates. The WinMain command-line provider removes one further direct gap. Native RtlCaptureContext resolves one additional direct and six DLL-chain records, including a Kernel32 alias. The 104 native and 206 adjacent names give 310 direct static candidates. The title EXE and DLL initializers have yet to run.
 
 ## Davranış kanıtı
 
@@ -29,7 +29,9 @@ The ten CRT memory and string providers reduce missing records from 284 to 278 d
 | CRT sonlandırma | Mapped DLL attach sırasında kayıt yaptı, EXE kendi tablosunu kullandı ve DLL callbacki detach sırasında çalıştı. LIFO, bozuk hedefler ve yeniden başlatma gereksinimi sınandı. | Gerçek CRT sonlandırma ve misafirler arası thread davranışı. |
 | Çok modüllü GS/TLS | Ayrı TLS slotlarını, hizalamayı ve yalıtımı denetleyen taşınabilir test geçti. | Linux-only eşlenmiş DLL/EXE GS testi WSL erişim engeli nedeniyle bekliyor. |
 | AMD64 unwind | XMM6–XMM15 save kayıtları ve 128 bit geri yükleme sınandı. Yakın kayıt için Windows RtlVirtualUnwind ile eşleşti. | İlk oyun TLS callback’i bitişik VCRUNTIME140_1 içindeki __CxxFrameHandler4’e gidiyor. Başlık EHs/noexcept gösteriyor, unwind ve try tablosu bayrakları kapalı. Sentetik Win64 handler search ve unwind çağrılarını aldı. Misafir stack snapshot dolaşımı ve Linux fault snapshot ile Win64 handler çağrısı sınandı. Ayrı worker canlı CPU hatası yakalıyor. Windows okuma/yazma testi geçti. Linux derleme ve ucontext doğrulaması, context restore ve gerçek FH4 açık. |
-| DirectStorage | Gerçek FactoryX2 IID ve slot 8 ile 32 MiB staging isteği sentetik PE’de çalıştı. IUnknown ve yanlış GUID/size sınandı. | FileX, QueueX1, StatusArrayX IID ve üç factory slotu gerçek çağrı yerlerinden doğrulandı. Seri testte COM ömrü doğrulandı. File.Close sentetik seri kuyruğu kapatmadan önce tamamladı. Çoklu kuyruk, GetHandle ve event/fence sözleşmelerinin gerçek yürütmesi açık. |
+| DirectStorage | The mapped PE exercises FactoryX2 staging, FileX/QueueX1/StatusArrayX interface binding, pending I/O drain on File.Close and an independent Win32 FileX.GetHandle. | Title execution, multiple queues and event/fence scheduling. |
+
+RtlVirtualUnwind can be explicitly bound in the sealed snapshot fixture. Its Win64 thunk validates the function and writable outputs, then uses the owned AMD64 V1 snapshot decoder. The fixture-only path remains among the unresolved title imports pending live stack and context-pointer support.
 
 Linux'ta CRT matematiği libm, UTC dönüşümü libc gmtime_r, bekleme Rust std üzerinden yürür. Windows testleri aynı Win64 girişlerini platforma uygun host işlemleriyle sınar. [Microsoft CRT matematik davranışı](https://learn.microsoft.com/en-us/cpp/c-runtime-library/floating-point-support)
 
@@ -39,14 +41,14 @@ VIctory-NVIDIA için yerel origin ile eşleşen d12eb1b revizyonunun Windows yü
 
 | DLL | İlk ölçüm | Tur başlangıcı | Güncel |
 | --- | ---: | ---: | ---: |
-| `msvcp140.dll` | 149 | 146 | 113 |
-| `libhttpclient.gdk.dll` | 131 | 116 | 97 |
-| `bink2scarlett.dll` | 41 | 38 | 25 |
-| `xboxbvhbuilder.dll` | 31 | 29 | 21 |
-| `vcruntime140.dll` | 29 | 29 | 20 |
-| `vcruntime140_1.dll` | 19 | 19 | 13 |
+| `msvcp140.dll` | 149 | 146 | 112 |
+| `libhttpclient.gdk.dll` | 131 | 116 | 96 |
+| `bink2scarlett.dll` | 41 | 38 | 24 |
+| `xboxbvhbuilder.dll` | 31 | 29 | 20 |
+| `vcruntime140.dll` | 29 | 29 | 19 |
+| `vcruntime140_1.dll` | 19 | 19 | 12 |
 | `amd_fidelityfx_loader_xbox.dll` | 9 | 7 | 5 |
-| **Toplam** | **409** | **384** | **294** |
+| **Toplam** | **409** | **384** | **288** |
 
 | API ailesi | İlk ölçüm | Tur başlangıcı | Güncel |
 | --- | ---: | ---: | ---: |
@@ -56,7 +58,7 @@ VIctory-NVIDIA için yerel origin ile eşleşen d12eb1b revizyonunun Windows yü
 | `crt.string` | 27 | 27 | 14 |
 | `win32.processthreads` | 23 | 20 | 14 |
 | `win32.file` | 21 | 19 | 19 |
-| `win32.rtlsupport` | 20 | 19 | 16 |
+| `win32.rtlsupport` | 20 | 19 | 10 |
 | `win32.errorhandling` | 19 | 18 | 12 |
 | `win32.libraryloader` | 16 | 14 | 14 |
 | `network` | 15 | 15 | 15 |
@@ -87,7 +89,7 @@ VIctory-NVIDIA için yerel origin ile eşleşen d12eb1b revizyonunun Windows yü
 | `win32.memory` | 1 | 1 | 1 |
 | `win32.processtopology-obsolete` | 1 | 1 | 1 |
 | `win32.profile` | 1 | 0 | 0 |
-| **Toplam** | **409** | **384** | **294** |
+| **Toplam** | **409** | **384** | **288** |
 
 
 Tam sınıflandırmayı tekrar almak için `python -m runtime.startup_check <yerel-PE> --dependencies` çalıştırılır. `--details` yerel kullanım için sağlayıcı, sembol, importer ve karar satırlarını ekler.

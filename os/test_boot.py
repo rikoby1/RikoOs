@@ -31,30 +31,46 @@ class BootShellTests(unittest.TestCase):
             text=True, capture_output=True, check=False,
         )
 
-    def test_profile_leaves_shell_on_x_failure_and_skips_other_sessions(self):
+    def test_profile_attempts_x_once_per_boot_and_preserves_the_shell(self):
         profile = SOURCE / "config/includes.chroot/etc/skel/.riko-session"
         program = '''
 session_tty=$2
 cmdline=$3
-tty() { printf '%s\n' "$session_tty"; }
-cat() { printf '%s\n' "$cmdline"; }
-startx() { printf 'launch %s\n' "$*"; return 1; }
+tty() { printf '%s\\n' "$session_tty"; }
+cat() {
+    case "$1" in
+        /proc/cmdline) printf '%s\\n' "$cmdline" ;;
+        /proc/sys/kernel/random/boot_id) printf '%s\\n' "$boot_id_fixture" ;;
+        *) return 1 ;;
+    esac
+}
+startx() { printf 'launch %s\\n' "$*"; return "$x_status"; }
 DISPLAY=$4
+HOME=$5
+boot_id_fixture=$6
+x_status=$7
 . "$1"
-printf '%s\n' shell-available
+printf '%s\\n' shell-available
 '''
-        for tty_name, cmdline, display, starts in (
-            ("/dev/tty1", "boot=live", "", True),
-            ("/dev/tty1", "boot=live riko.textmode=1", "", False),
-            ("/dev/tty2", "boot=live", "", False),
-            ("/dev/tty1", "boot=live", ":1", False),
-        ):
-            with self.subTest(tty=tty_name, cmdline=cmdline, display=display):
-                run = self.run_shell(program, profile.as_posix(), tty_name, cmdline, display)
-                self.assertEqual(run.returncode, 0, run.stderr)
-                self.assertIn("shell-available", run.stdout)
-                self.assertEqual("launch /usr/bin/python3 /opt/riko/console.py" in run.stdout, starts)
-                self.assertEqual("graphics failed" in run.stderr, starts)
+        with tempfile.TemporaryDirectory(dir=".") as directory:
+            home = Path(os.path.relpath(directory)).as_posix()
+            for tty_name, cmdline, display, boot, status, starts in (
+                ("/dev/tty1", "boot=live riko.textmode=1", "", "a", "1", False),
+                ("/dev/tty2", "boot=live", "", "a", "1", False),
+                ("/dev/tty1", "boot=live", ":1", "a", "1", False),
+                ("/dev/tty1", "boot=live", "", "a", "1", True),
+                ("/dev/tty1", "boot=live", "", "a", "1", False),
+                ("/dev/tty1", "boot=live", "", "b", "0", True),
+                ("/dev/tty1", "boot=live", "", "b", "0", False),
+            ):
+                with self.subTest(tty=tty_name, cmdline=cmdline, boot=boot):
+                    run = self.run_shell(program, profile.as_posix(), tty_name, cmdline,
+                                         display, home, boot, status)
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    self.assertIn("shell-available", run.stdout)
+                    self.assertEqual("launch /usr/bin/python3 /opt/riko/console.py -- :0 vt1 -keeptty -nolisten tcp"
+                                     in run.stdout, starts, run.stdout + run.stderr)
+                    self.assertEqual("graphics failed" in run.stderr, starts and status == "1")
 
     def test_export_stages_named_artifacts_and_rejects_bad_checksums(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -39,6 +39,16 @@ static constexpr VkDeviceSize remaining(VkDeviceSize limit, VkDeviceSize used) {
 }
 static_assert(remaining(100, 80) == 20 && remaining(100, 101) == 0);
 
+static bool supportsMesh(VkPhysicalDevice physical) {
+    VkPhysicalDeviceMeshShaderFeaturesEXT mesh{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
+    VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    features.pNext = &mesh;
+    vkGetPhysicalDeviceFeatures2(physical, &features);
+    VkPhysicalDeviceProperties properties{};
+    vkGetPhysicalDeviceProperties(physical, &properties);
+    return mesh.meshShader && properties.apiVersion >= VK_API_VERSION_1_2;
+}
+
 struct Gpu {
     VkPhysicalDevice physical;
     VkPhysicalDeviceProperties props{};
@@ -53,7 +63,8 @@ struct Gpu {
     VkFence fence{};
     Cleanup cleanup;
 
-    explicit Gpu(VkPhysicalDevice physical, VkQueueFlagBits requiredQueue = VK_QUEUE_GRAPHICS_BIT)
+    explicit Gpu(VkPhysicalDevice physical, VkQueueFlagBits requiredQueue = VK_QUEUE_GRAPHICS_BIT,
+                 bool mesh = false)
         : physical(physical) {
         vkGetPhysicalDeviceProperties(physical, &props);
         vkGetPhysicalDeviceMemoryProperties(physical, &memory);
@@ -81,6 +92,18 @@ struct Gpu {
         VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
         di.queueCreateInfoCount = 1;
         di.pQueueCreateInfos = &qi;
+        const char* meshExtension = VK_EXT_MESH_SHADER_EXTENSION_NAME;
+        VkPhysicalDeviceMeshShaderFeaturesEXT meshFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
+        if (mesh) {
+            if (std::none_of(extensions.begin(), extensions.end(), [&](const auto& item) {
+                return std::strcmp(item.extensionName, meshExtension) == 0;
+            }))
+                throw std::runtime_error("VK_EXT_mesh_shader is unavailable");
+            meshFeatures.meshShader = VK_TRUE;
+            di.enabledExtensionCount = 1;
+            di.ppEnabledExtensionNames = &meshExtension;
+            di.pNext = &meshFeatures;
+        }
         VK_TRY(vkCreateDevice(physical, &di, nullptr, &device));
         cleanup.calls.emplace_back([this]{ vkDestroyDevice(device, nullptr); });
         vkGetDeviceQueue(device, family, 0, &queue);
@@ -464,7 +487,7 @@ struct TextureSet {
 };
 
 // Render a known triangle. Its diagonal misses all sample centres in this viewport.
-static size_t raster(Gpu& gpu, const std::filesystem::path& shaders) {
+static size_t raster(Gpu& gpu, const std::filesystem::path& shaders, bool mesh = false) {
     constexpr uint32_t w = 128, h = 96;
     VkDevice device = gpu.device;
     Image target(gpu,{w,h,1},VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
@@ -519,8 +542,8 @@ static size_t raster(Gpu& gpu, const std::filesystem::path& shaders) {
         stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         stage.pName = "main";
     }
-    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-    stages[0].module = shader(device, shaders / "scene.vert.spv", cleanup);
+    stages[0].stage = mesh ? VK_SHADER_STAGE_MESH_BIT_EXT : VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = shader(device, shaders / (mesh ? "scene.mesh.spv" : "scene.vert.spv"), cleanup);
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
     stages[1].module = shader(device, shaders / "scene.frag.spv", cleanup);
     VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
@@ -557,8 +580,8 @@ static size_t raster(Gpu& gpu, const std::filesystem::path& shaders) {
     pi.renderPass = renderPass;
     pi.stageCount = 2;
     pi.pStages = stages;
-    pi.pVertexInputState = &vertices;
-    pi.pInputAssemblyState = &assembly;
+    pi.pVertexInputState = mesh ? nullptr : &vertices;
+    pi.pInputAssemblyState = mesh ? nullptr : &assembly;
     pi.pViewportState = &vp;
     pi.pRasterizationState = &rs;
     pi.pMultisampleState = &ms;
@@ -567,6 +590,9 @@ static size_t raster(Gpu& gpu, const std::filesystem::path& shaders) {
     VK_TRY(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pi, nullptr, &pipeline));
     cleanup.calls.emplace_back([=]{ vkDestroyPipeline(device, pipeline, nullptr); });
     Buffer readback(gpu,w*h*4,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    const auto drawMesh = mesh ? reinterpret_cast<PFN_vkCmdDrawMeshTasksEXT>(
+        vkGetDeviceProcAddr(device, "vkCmdDrawMeshTasksEXT")) : nullptr;
+    if (mesh && !drawMesh) throw std::runtime_error("Mesh draw entry point missing");
     gpu.submit([&](VkCommandBuffer cmd) {
         VkClearValue clear{};
         clear.color.float32[2] = clear.color.float32[3] = 1;
@@ -581,7 +607,8 @@ static size_t raster(Gpu& gpu, const std::filesystem::path& shaders) {
         vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,layout,0,
                                 static_cast<uint32_t>(textureSet.sets.size()),textureSet.sets.data(),0,nullptr);
         vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(shaderInput), shaderInput.data());
-        vkCmdDraw(cmd,3,1,0,0);
+        if (drawMesh) drawMesh(cmd, 1, 1, 1);
+        else vkCmdDraw(cmd, 3, 1, 0, 0);
         vkCmdEndRenderPass(cmd);
         VkBufferImageCopy region{};
         region.imageExtent = target.extent;
@@ -662,9 +689,9 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL debug(VkDebugUtilsMessageSeverityFlagBitsE
     return VK_FALSE;
 }
 
-static void run(const std::filesystem::path& shaders, bool validation, int selected, bool wave64, int sourceLane) {
+static void run(const std::filesystem::path& shaders, bool validation, int selected, bool wave64, int sourceLane, bool mesh) {
     VkApplicationInfo ai{VK_STRUCTURE_TYPE_APPLICATION_INFO};
-    ai.apiVersion = VK_API_VERSION_1_1;
+    ai.apiVersion = mesh ? VK_API_VERSION_1_2 : VK_API_VERSION_1_1;
     ai.pApplicationName = "RikoGPU reference";
     VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ci.pApplicationInfo = &ai;
@@ -707,19 +734,25 @@ static void run(const std::filesystem::path& shaders, bool validation, int selec
     std::vector<std::unique_ptr<Gpu>> gpus(count);
     for (uint32_t i = 0; i < count; ++i) {
         if (selected >= 0 && int(i) != selected) continue;
-        gpus[i] = std::make_unique<Gpu>(devices[i], wave64 ? VK_QUEUE_COMPUTE_BIT : VK_QUEUE_GRAPHICS_BIT);
+        if (mesh && !supportsMesh(devices[i])) {
+            std::cout << "mesh_unavailable\t" << i << '\n';
+            continue;
+        }
+        gpus[i] = std::make_unique<Gpu>(devices[i], wave64 ? VK_QUEUE_COMPUTE_BIT : VK_QUEUE_GRAPHICS_BIT, mesh);
         auto& gpu = *gpus[i];
         if (wave64) {
             verifyWave64(gpu, shaders, i, sourceLane);
             continue;
         }
-        auto mismatched = raster(gpu,shaders);
-        std::cout << "raster\t" << i << '\t' << gpu.props.deviceName << '\t' << gpu.props.vendorID
+        auto mismatched = raster(gpu, shaders, mesh);
+        std::cout << (mesh ? "mesh\t" : "raster\t") << i << '\t' << gpu.props.deviceName << '\t' << gpu.props.vendorID
                   << '\t' << gpu.props.deviceID << '\t' << mismatched << '\t' << gpu.props.driverVersion
                   << '\t' << gpu.props.apiVersion << '\n';
         if (mismatched) throw std::runtime_error("Raster output differs from analytic reference");
     }
-    for (uint32_t i = 0; !wave64 && i < count; ++i) if (gpus[i])
+    if (mesh && std::none_of(gpus.begin(), gpus.end(), [](const auto& gpu) { return bool(gpu); }))
+        throw std::runtime_error("No requested device supports Vulkan mesh shaders");
+    for (uint32_t i = 0; !mesh && !wave64 && i < count; ++i) if (gpus[i])
         for (uint32_t j = 0; j < count; ++j) if (gpus[j])
             transfer(*gpus[i], *gpus[j], i, j);
     for (uint32_t i = 0; i < count; ++i) if (gpus[i])
@@ -728,14 +761,17 @@ static void run(const std::filesystem::path& shaders, bool validation, int selec
 
 int main(int argc, char** argv) {
     try {
-        if (argc < 2 || argc > 6 || (argc >= 5 && std::string(argv[4]) != "wave64"))
-            throw std::runtime_error("rikogpu SHADER_DIR [on|off] [GPU_INDEX] [wave64 [SOURCE_LANE]]");
-        bool validation = argc < 3 || std::string(argv[2]) == "on";
-        int selected = argc < 4 ? -1 : std::stoi(argv[3]);
+        const std::string mode = argc >= 5 ? argv[4] : "raster";
+        const bool wave64 = mode == "wave64";
+        const bool mesh = mode == "mesh";
+        if (argc < 2 || argc > 6 || (argc >= 5 && !wave64 && !mesh) || (argc == 6 && !wave64))
+            throw std::runtime_error("rikogpu SHADER_DIR [on|off] [GPU_INDEX] [mesh|wave64 [SOURCE_LANE]]");
+        const bool validation = argc < 3 || std::string(argv[2]) == "on";
+        const int selected = argc < 4 ? -1 : std::stoi(argv[3]);
         const int sourceLane = argc < 6 ? -1 : std::stoi(argv[5]);
         if (sourceLane < -1 || sourceLane > 63)
             throw std::runtime_error("Wave64 source lane is out of range");
-        run(argv[1], validation, selected, argc >= 5, sourceLane);
+        run(argv[1], validation, selected, wave64, sourceLane, mesh);
         std::cout << "validation_errors\t" << errors.load() << '\n';
         return errors.load() ? 1 : 0;
     } catch (const std::exception& e) {

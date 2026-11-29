@@ -170,6 +170,8 @@ pub struct HandlerInput {
     pub frame: usize,
     pub code: u32,
     pub flags: u32,
+    pub argument_count: u32,
+    pub arguments: [usize; 15],
 }
 
 #[repr(C)]
@@ -232,6 +234,7 @@ pub unsafe fn call_handler_fixture(input: &HandlerInput) -> u32 {
             .is_none_or(|end| end > image.end)
         || input.frame == 0
         || input.flags & !3 != 0
+        || input.argument_count as usize > input.arguments.len()
     {
         return INVALID;
     }
@@ -241,10 +244,12 @@ pub unsafe fn call_handler_fixture(input: &HandlerInput) -> u32 {
         flags: input.flags,
         nested: 0,
         address: input.control_pc,
-        argument_count: 0,
+        argument_count: input.argument_count,
         padding: 0,
         arguments: [0; 15],
     };
+    let count = input.argument_count as usize;
+    record.arguments[..count].copy_from_slice(&input.arguments[..count]);
     let mut context = Context { bytes: [0; 1232] };
     context.bytes[48..52].copy_from_slice(&0x0010_0001u32.to_le_bytes()); // CONTEXT_CONTROL
     context.bytes[152..160].copy_from_slice(&input.frame.to_le_bytes()); // RSP

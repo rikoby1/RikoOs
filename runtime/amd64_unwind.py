@@ -1,4 +1,5 @@
 """Reconstruct one AMD64 Windows frame from version-1 unwind data and a stack snapshot."""
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from struct import unpack_from
 
@@ -27,8 +28,13 @@ def resolve_unwind_chain(function, read_rva, check_code_span):
     read_rva bounds reads to file-backed sections. check_code_span validates
     executable instruction ranges. The language handler data remains opaque.
     """
+    return _read_unwind_chain(function, read_rva, check_code_span)[0]
+
+
+def _read_unwind_chain(function, read_rva, check_code_span):
     seen = set()
     frame = None
+    records = []
     for _ in range(MAX_CHAIN_RECORDS):
         begin, end, unwind = function
         if begin >= end or not unwind or unwind % 4:
@@ -52,7 +58,8 @@ def resolve_unwind_chain(function, read_rva, check_code_span):
 
         tail_offset = 4 + 2 * (slots + (slots & 1))
         trailer = RUNTIME_FUNCTION_BYTES if flags == CHAINED_INFO else 4 if flags else 0
-        raw = read_rva(unwind, tail_offset + trailer)
+        raw = bytes(read_rva(unwind, tail_offset + trailer))
+        records.append((function, bytes((1,)) + raw[1:tail_offset]))
         if flags == CHAINED_INFO:
             parent = unpack_from("<III", raw, tail_offset)
             if parent[0] > begin:
@@ -62,8 +69,8 @@ def resolve_unwind_chain(function, read_rva, check_code_span):
         if flags & (EXCEPTION_HANDLER | TERMINATION_HANDLER):
             handler_rva, = unpack_from("<I", raw, tail_offset)
             check_code_span(handler_rva, handler_rva + 1)
-            return UnwindChain(len(seen), flags, handler_rva, unwind + tail_offset + 4)
-        return UnwindChain(len(seen), 0, None, None)
+            return UnwindChain(len(seen), flags, handler_rva, unwind + tail_offset + 4), records
+        return UnwindChain(len(seen), 0, None, None), records
     raise ValueError("AMD64 unwind chain exceeds the supported depth")
 
 
@@ -90,7 +97,7 @@ class Caller:
     xmm: dict[int, bytes] = field(default_factory=dict)
 
 
-def decode_unwind_info(data):
+def decode_unwind_info(data, *, _chained=False):
     """Decode V1 integer and XMM save operations. Reject chained or handler-bearing recipes."""
     if len(data) < 4:
         raise ValueError("Truncated AMD64 unwind header")
@@ -146,7 +153,7 @@ def decode_unwind_info(data):
                 raise ValueError("Invalid AMD64 unwind stack size")
             index += extra_slots
         operations.append(Operation(offset, kind, register, size))
-    if sum(op.kind == 3 for op in operations) != bool(frame_register):
+    if sum(op.kind == 3 for op in operations) != bool(frame_register and not _chained):
         raise ValueError("Missing or repeated AMD64 frame operation")
     return Recipe(frame_register, frame_offset, tuple(operations))
 
@@ -171,33 +178,24 @@ def _restore_return(read, rsp, registers, xmm):
     return Caller(rip, rsp + 8, registers, xmm)
 
 
-def unwind_epilogue(code, *, rsp, registers, stack_base, stack, xmm=None):
-    """Advance from a known AMD64 epilogue instruction through ADD, POP and RET.
-
-    The caller passes only bytes in the current function. Frame-pointer LEA
-    and tail-jump forms are rejected until their operands are modeled.
-    """
-    read = _stack_reader(stack_base, stack, rsp)
-    index = 0
+def _epilogue_steps(code):
+    index = adjustment = 0
     if code[:3] in (b"\x48\x83\xc4", b"\x48\x81\xc4"):
-        length = 1 if code[1] == 0x83 else 4
-        index = 3 + length
+        index = 4 if code[1] == 0x83 else 7
         if len(code) < index:
-            raise ValueError("Truncated AMD64 epilogue stack adjustment")
+            return None
         adjustment = int.from_bytes(code[3:index], "little", signed=True)
         if adjustment < 0 or adjustment % 8:
-            raise ValueError("Invalid AMD64 epilogue stack adjustment")
-        rsp += adjustment
+            return None
 
-    restored = dict(registers)
-    restored_xmm = dict(xmm or {})
+    pops = []
     for _ in range(len(NONVOLATILE) + 1):
         if index >= len(code):
             break
         opcode = code[index]
         index += 1
         if opcode == 0xc3:
-            return _restore_return(read, rsp, restored, restored_xmm)
+            return adjustment, pops
         extended = opcode == 0x41
         if extended and index < len(code):
             opcode = code[index]
@@ -205,9 +203,26 @@ def unwind_epilogue(code, *, rsp, registers, stack_base, stack, xmm=None):
         register = opcode - 0x58 + (8 if extended else 0)
         if not 0x58 <= opcode <= 0x5f or register not in NONVOLATILE:
             break
+        pops.append(register)
+    return None
+
+
+def unwind_epilogue(code, *, rsp, registers, stack_base, stack, xmm=None):
+    """Advance from a known AMD64 epilogue instruction through ADD, POP and RET."""
+    steps = _epilogue_steps(code)
+    if steps is None:
+        raise ValueError("Unsupported or truncated AMD64 epilogue")
+    return _apply_epilogue(steps, _stack_reader(stack_base, stack, rsp), rsp, registers, xmm)
+
+
+def _apply_epilogue(steps, read, rsp, registers, xmm):
+    adjustment, pops = steps
+    rsp += adjustment
+    restored = dict(registers)
+    for register in pops:
         restored[register] = int.from_bytes(read(rsp, 8), "little")
         rsp += 8
-    raise ValueError("Unsupported or truncated AMD64 epilogue")
+    return _restore_return(read, rsp, restored, dict(xmm or {}))
 
 
 def unwind_prologue_or_body(recipe, *, pc_offset, rsp, registers, stack_base, stack, xmm=None):
@@ -241,3 +256,99 @@ def unwind_prologue_or_body(recipe, *, pc_offset, rsp, registers, stack_base, st
         elif op.kind in (8, 9):
             restored_xmm[op.register] = read(frame + op.size, 16)
     return _restore_return(read, rsp, restored, restored_xmm)
+
+
+
+@dataclass(frozen=True)
+class FrameSite:
+    image_base: int
+    function: tuple[int, int, int] | None
+    read_rva: Callable[[int, int], bytes]
+    check_code_span: Callable[[int, int], None]
+
+
+@dataclass(frozen=True)
+class GuestFrame:
+    context: Caller
+    image_base: int
+    handler: UnwindChain | None
+    establisher: int
+
+
+def walk_guest_stack(initial, locate, *, stack_base, stack, max_frames=64):
+    """Walk an owned AMD64 stack snapshot with a caller-supplied executable image index.
+
+    locate(pc) identifies an executable address, including mapped leaf
+    functions. Unrecognized modules and unsupported metadata stop the walk.
+    This is an explicit snapshot API and never dispatches a native signal.
+    """
+    if not 1 <= max_frames <= 256:
+        raise ValueError("Invalid AMD64 stack walk depth")
+    frames = []
+    current = initial
+    while current.rip:
+        if len(frames) == max_frames:
+            raise ValueError("AMD64 stack walk depth exceeded")
+        site = locate(current.rip)
+        if site is None:
+            raise ValueError("AMD64 stack contains a PC outside owned executable images")
+        read_stack = _stack_reader(stack_base, stack, current.rsp)
+        if site.function is None:
+            caller = _restore_return(read_stack, current.rsp, dict(current.registers), dict(current.xmm))
+            frames.append(GuestFrame(current, site.image_base, None, current.rsp))
+        else:
+            caller, handler, establisher = _walk_function(current, site, read_stack, stack_base, stack)
+            frames.append(GuestFrame(current, site.image_base, handler, establisher))
+        if not current.rsp < caller.rsp <= stack_base + len(stack):
+            raise ValueError("AMD64 stack walk failed to advance within the snapshot")
+        current = caller
+    return tuple(frames)
+
+
+def _walk_function(current, site, read_stack, stack_base, stack):
+    begin, end, _ = site.function
+    rva = current.rip - site.image_base
+    if not begin <= rva < end:
+        raise ValueError("AMD64 runtime function does not contain the control PC")
+    handler, records = _read_unwind_chain(site.function, site.read_rva, site.check_code_span)
+    offset = rva - begin
+    _, own = records[0]
+    _, primary = records[-1]
+    if offset >= own[1]:
+        code = bytes(site.read_rva(rva, min(end - rva, 24)))
+        steps = _epilogue_steps(code)
+        if steps is not None:
+            return _apply_epilogue(steps, read_stack, current.rsp, current.registers, current.xmm), None, current.rsp
+        # Avoid treating a skipped cleanup/tail jump as a function body.
+        stack_lea = (len(code) >= 3 and code[:2] in (b"\x48\x8d", b"\x49\x8d")
+                     and code[2] & 0x38 == 0x20)
+        tail_jump = (code[:1] in (b"\xe9", b"\xeb") or
+                     len(code) >= 2 and code[0] == 0xff and code[1] & 0x38 == 0x20)
+        if stack_lea or tail_jump:
+            raise ValueError("Unsupported AMD64 epilogue or control-transfer prefix")
+
+    recipe = decode_unwind_info(primary)
+    establisher = current.rsp
+    primary_operations = recipe.operations if len(records) > 1 else tuple(
+        op for op in recipe.operations if op.offset <= offset
+    )
+    if any(op.kind == 3 for op in primary_operations):
+        value = current.registers.get(recipe.frame_register)
+        if value is None:
+            raise ValueError("The frame register is missing")
+        establisher = value - recipe.frame_offset
+        if not stack_base <= establisher <= stack_base + len(stack):
+            raise ValueError("Establisher frame is outside the stack snapshot")
+
+    restores = []
+    for index, (_, raw) in enumerate(records[:-1]):
+        secondary = decode_unwind_info(raw, _chained=True)
+        if any(op.kind not in (4, 5, 8, 9) for op in secondary.operations):
+            raise ValueError("Unsupported AMD64 chained stack adjustment")
+        # All predecessor prologues have completed in a chained region.
+        restores.extend(op for op in secondary.operations if index or op.offset <= offset)
+    plan = Recipe(recipe.frame_register, recipe.frame_offset,
+                  tuple(restores) + primary_operations)
+    caller = unwind_prologue_or_body(plan, pc_offset=0xffffffff, rsp=current.rsp, registers=current.registers,
+                                     stack_base=stack_base, stack=stack, xmm=current.xmm)
+    return caller, handler if offset >= own[1] and handler.handler_flags else None, establisher

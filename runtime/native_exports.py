@@ -70,6 +70,15 @@ POINTER_SYMBOLS = tuple(("api-ms-win-core-util-l1-1-0.dll", name)
                         for name in ("EncodePointer", "DecodePointer"))
 
 
+CALENDAR_SYMBOLS = (
+    ("api-ms-win-core-sysinfo-l1-1-0.dll", "GetLocalTime"),
+    ("api-ms-win-core-timezone-l1-1-0.dll", "FileTimeToSystemTime"),
+    ("api-ms-win-core-timezone-l1-1-0.dll", "SystemTimeToFileTime"),
+    ("api-ms-win-crt-time-l1-1-0.dll", "_time64"),
+    ("api-ms-win-crt-time-l1-1-0.dll", "_difftime64"),
+)
+
+
 CRT_RUNTIME_API = "api-ms-win-crt-runtime-l1-1-0.dll"
 CRT_HEAP_API = "api-ms-win-crt-heap-l1-1-0.dll"
 CRT_SYMBOLS = (
@@ -97,6 +106,9 @@ CRT_LOG_REMAINDER_SYMBOLS = tuple(("api-ms-win-crt-math-l1-1-0.dll", name) for n
 CRT_EXIT_SYMBOLS = tuple((CRT_RUNTIME_API, name) for name in (
     "_initialize_onexit_table", "_register_onexit_function", "_execute_onexit_table",
 ))
+
+
+CRT_PROCESS_EXIT = tuple((CRT_RUNTIME_API, name) for name in ("_crt_atexit", "_set_errno"))
 
 
 UNWIND_PC = ("api-ms-win-core-rtlsupport-l1-1-0.dll", "RtlPcToFileHeader")
@@ -167,7 +179,7 @@ NATIVE_ALIASES = {("kernel32.dll", key[1]): key
 
 KNOWN_NATIVE_IMPORTS = frozenset(
     WIN32_SYMBOLS + FILE_SYMBOLS + THREAD_SYMBOLS + TIME_SYMBOLS + XMEM_SYMBOLS
-    + VMEM_SYMBOLS + PHYSICAL_SYMBOLS + CRT_SYMBOLS + CRT_EXIT_SYMBOLS + CRT_MATH_SYMBOLS + CRT_TRIG_SYMBOLS + CRT_LOG_REMAINDER_SYMBOLS + CRT_CTYPE_SYMBOLS + MODULE_SYMBOLS + SYNC_SYMBOLS + CONDITION_SYMBOLS + SRW_SYMBOLS + PROCESSOR_SYMBOLS + POINTER_SYMBOLS + WIN32_CLOCK_SYMBOLS + PROCESS_SYMBOLS + (VMEM_QUERY_SYMBOL, CURRENT_PROCESS_SYMBOL, UNWIND_LOOKUP, UNWIND_PC)
+    + VMEM_SYMBOLS + PHYSICAL_SYMBOLS + CRT_SYMBOLS + CRT_EXIT_SYMBOLS + CRT_PROCESS_EXIT + CRT_MATH_SYMBOLS + CRT_TRIG_SYMBOLS + CRT_LOG_REMAINDER_SYMBOLS + CRT_CTYPE_SYMBOLS + MODULE_SYMBOLS + SYNC_SYMBOLS + CONDITION_SYMBOLS + SRW_SYMBOLS + PROCESSOR_SYMBOLS + POINTER_SYMBOLS + CALENDAR_SYMBOLS + WIN32_CLOCK_SYMBOLS + PROCESS_SYMBOLS + (VMEM_QUERY_SYMBOL, CURRENT_PROCESS_SYMBOL, UNWIND_LOOKUP, UNWIND_PC)
 ) | NATIVE_ALIASES.keys()
 FIXTURE_ONLY_IMPORTS = frozenset({("xcrdapi.dll", "DStorageGetFactory")})
 
@@ -175,7 +187,7 @@ FIXTURE_ONLY_IMPORTS = frozenset({("xcrdapi.dll", "DStorageGetFactory")})
 def win32_bindings(lookup, *, files=False, thread=False, xmem=False, vmem=False, crt=False, unwind=False, modules=False, sync=False):
     """Convert the native export IDs into named IAT targets."""
     bindings = {}
-    groups = [(1, WIN32_SYMBOLS), (19, TIME_SYMBOLS), (29, (CURRENT_PROCESS_SYMBOL,)), (55, WIN32_CLOCK_SYMBOLS), (120, PROCESSOR_SYMBOLS), (123, POINTER_SYMBOLS)]
+    groups = [(1, WIN32_SYMBOLS), (19, TIME_SYMBOLS), (29, (CURRENT_PROCESS_SYMBOL,)), (55, WIN32_CLOCK_SYMBOLS), (120, PROCESSOR_SYMBOLS), (123, POINTER_SYMBOLS), (152, CALENDAR_SYMBOLS)]
     if files:
         groups.append((7, FILE_SYMBOLS))
     if thread:
@@ -185,7 +197,7 @@ def win32_bindings(lookup, *, files=False, thread=False, xmem=False, vmem=False,
     if vmem:
         groups.extend(((24, VMEM_SYMBOLS), (28, (VMEM_QUERY_SYMBOL,))))
     if crt:
-        groups.extend(((30, CRT_SYMBOLS), (41, CRT_MATH_SYMBOLS), (57, PROCESS_SYMBOLS), (64, CRT_CTYPE_SYMBOLS), (84, CRT_EXIT_SYMBOLS), (128, CRT_TRIG_SYMBOLS), (143, CRT_LOG_REMAINDER_SYMBOLS)))
+        groups.extend(((30, CRT_SYMBOLS), (41, CRT_MATH_SYMBOLS), (57, PROCESS_SYMBOLS), (64, CRT_CTYPE_SYMBOLS), (84, CRT_EXIT_SYMBOLS), (128, CRT_TRIG_SYMBOLS), (143, CRT_LOG_REMAINDER_SYMBOLS), (157, CRT_PROCESS_EXIT)))
     if unwind:
         groups.extend(((37, (UNWIND_LOOKUP,)), (119, (UNWIND_PC,))))
     if modules:

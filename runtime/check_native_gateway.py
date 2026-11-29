@@ -22,11 +22,11 @@ from runtime.pages import PAGE_SIZE, PageMemory
 from runtime.xmem import PhysicalCalls
 from runtime.asset_files import AssetFiles
 from runtime.file_calls import ERROR_INVALID_HANDLE, ERROR_NOT_SUPPORTED, INVALID_HANDLE, FileCalls
-from runtime.fixture_pe import (STORAGE_FACTORY_IMPORT, make_condition_fixture, make_critical_section_fixture, make_crt_exit_fixture, make_crt_fixture, make_ctype_fixture, make_export_library, make_file_fixture, make_fixture, make_initialized_library, make_language_handler_fixture,
-                                make_math_fixture, make_module_lookup_fixture, make_module_unwind_fixture, make_pointer_fixture, make_process_fixture, make_process_library, make_processor_fixture, make_srw_fixture, make_static_tls_fixture, make_storage_fixture, make_thread_fixture,
+from runtime.fixture_pe import (STORAGE_FACTORY_IMPORT, make_calendar_fixture, make_condition_fixture, make_critical_section_fixture, make_crt_exit_fixture, make_crt_fixture, make_ctype_fixture, make_export_library, make_file_fixture, make_fixture, make_initialized_library, make_language_handler_fixture,
+                                make_math_fixture, make_module_lookup_fixture, make_module_unwind_fixture, make_pointer_fixture, make_process_exit_fixture, make_process_fixture, make_process_library, make_processor_fixture, make_srw_fixture, make_static_tls_fixture, make_storage_fixture, make_thread_fixture,
                                 make_unwind_fixture, make_virtual_memory_fixture)
 from runtime.guest import install_tls, patch_image, resolve_imports
-from runtime.native_exports import (CONDITION_SYMBOLS, CRT_CTYPE_SYMBOLS, CRT_EXIT_SYMBOLS, CRT_LOG_REMAINDER_SYMBOLS, CRT_MATH_SYMBOLS, CRT_SYMBOLS, CRT_TRIG_SYMBOLS, CURRENT_PROCESS_SYMBOL, FILE_SYMBOLS, MODULE_SYMBOLS, POINTER_SYMBOLS, PROCESSOR_SYMBOLS, PROCESS_SYMBOLS, SRW_SYMBOLS, SYNC_SYMBOLS, PHYSICAL_SYMBOLS,
+from runtime.native_exports import (CALENDAR_SYMBOLS, CONDITION_SYMBOLS, CRT_CTYPE_SYMBOLS, CRT_EXIT_SYMBOLS, CRT_LOG_REMAINDER_SYMBOLS, CRT_MATH_SYMBOLS, CRT_PROCESS_EXIT, CRT_SYMBOLS, CRT_TRIG_SYMBOLS, CURRENT_PROCESS_SYMBOL, FILE_SYMBOLS, MODULE_SYMBOLS, POINTER_SYMBOLS, PROCESSOR_SYMBOLS, PROCESS_SYMBOLS, SRW_SYMBOLS, SYNC_SYMBOLS, PHYSICAL_SYMBOLS,
                                     THREAD_SYMBOLS, TIME_SYMBOLS, UNWIND_LOOKUP, UNWIND_PC, VMEM_QUERY_SYMBOL, VMEM_SYMBOLS,
                                     WIN32_CLOCK_SYMBOLS, WIN32_SYMBOLS, XMEM_SYMBOLS, win32_bindings)
 from runtime.native_image import EXECUTE, READ, WRITE, check_code_targets, load_fixture, page_permissions
@@ -50,7 +50,8 @@ class HandlerInput(ctypes.Structure):
     _fields_ = [(name, ctypes.c_size_t) for name in (
         "image_base", "image_size", "code_begin", "code_end", "handler",
         "handler_data", "function_entry", "control_pc", "frame",
-    )] + [("code", ctypes.c_uint32), ("flags", ctypes.c_uint32)]
+    )] + [("code", ctypes.c_uint32), ("flags", ctypes.c_uint32),
+         ("argument_count", ctypes.c_uint32), ("arguments", ctypes.c_size_t * 15)]
 
 
 class CrtImage(ctypes.Structure):
@@ -518,6 +519,15 @@ class NativeGateway(unittest.TestCase):
                     )
                     self.assertEqual((unknown, query_rc, release_count), (factory, S_OK, 1))
                     self.assertEqual((bad_size, configured, late), (E_INVALIDARG, S_OK, 0x80004005))
+                    for record, pointer in ((0x2240, file),
+                                            (0x2258, ctypes.c_uint64.from_address(base + 0x2360).value),
+                                            (0x2270, ctypes.c_uint64.from_address(base + 0x2368).value)):
+                        accepted, result, remaining, rejected = struct.unpack(
+                            "<QIIQ", ctypes.string_at(base + record, 24),
+                        )
+                        self.assertEqual((accepted, result, remaining, rejected), (pointer, S_OK, 1, 0))
+                    self.assertEqual(struct.unpack("<III", ctypes.string_at(base + 0x2288, 12)),
+                                     (0x80004002,) * 3)
                     self.assertTrue(factory and file)
                     self.assertEqual(ctypes.c_uint32.from_address(base + 0x2370).value, 1)
                     if physical:
@@ -698,6 +708,55 @@ class NativeGateway(unittest.TestCase):
             self.assertEqual(ctypes.c_uint32.from_address(dll_base + 0x2340).value, 1)
             self.assertEqual(ctypes.c_int32.from_address(dll_base + 0x236c).value, 0)
 
+    def test_crt_process_exit_runs_owned_callbacks_in_reverse_order(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "process-exit.exe"
+            path.write_bytes(make_process_exit_fixture((*CRT_PROCESS_EXIT, CRT_SYMBOLS[2])))
+            image, mapped = map_image(path)
+            check_code_targets(image, image.entry, 0x1200, 0x1220)
+            exports = win32_bindings(self.library.riko_win32_export, crt=True)
+            bindings = resolve_imports(image.imports, exports)
+            with load_fixture(image, mapped, lambda base: patch_image(mapped, image, base, bindings)) as base:
+                self.assertEqual(self.library.riko_start_crt_fixture(
+                    base, image.entry, 0x1000, 0x400, 0x3000, 0x200, 0x2000, 0xa00,
+                ), 0)
+                self.assertEqual(struct.unpack("<5i", ctypes.string_at(base + 0x2340, 20)),
+                                 (21, 37, 0, 0, -1))
+
+    def test_mapped_calendar_round_trip_and_time64(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "calendar.exe"
+            path.write_bytes(make_calendar_fixture((*CALENDAR_SYMBOLS, WIN32_SYMBOLS[2])))
+            image, mapped = map_image(path)
+            exports = win32_bindings(self.library.riko_win32_export)
+            bindings = resolve_imports(image.imports, exports)
+            check_code_targets(image, image.entry)
+            struct.pack_into("<8H", mapped, 0x2300, 2000, 2, 0, 29, 23, 58, 59, 999)
+            struct.pack_into("<8H", mapped, 0x2310, 1900, 2, 0, 29, 0, 0, 0, 0)
+            struct.pack_into("<Q", mapped, 0x2358, 123)
+            callbacks = (ctypes.c_size_t * 0)()
+            with load_fixture(image, mapped, lambda base: patch_image(mapped, image, base, bindings)) as base:
+                before = int(time.time())
+                self.assertEqual(self.library.riko_start_mapped_fixture(
+                    base, image.entry, callbacks, 0, FILE_HOST(), 0x2000, 0xa00,
+                ), 0)
+                local_year, = struct.unpack("<H", ctypes.string_at(base + 0x2340, 2))
+                self.assertEqual(local_year, datetime.now().year)
+                ticks, rejected = struct.unpack("<QQ", ctypes.string_at(base + 0x2350, 16))
+                moment = datetime(2000, 2, 29, 23, 58, 59, 999000, tzinfo=timezone.utc)
+                epoch = datetime(1601, 1, 1, tzinfo=timezone.utc)
+                delta = moment - epoch
+                self.assertEqual(ticks, (delta.days * 86400 + delta.seconds) * 10_000_000 + 9_990_000)
+                self.assertEqual(rejected, 123)
+                self.assertEqual(struct.unpack("<8H", ctypes.string_at(base + 0x2360, 16)),
+                                 (2000, 2, 2, 29, 23, 58, 59, 999))
+                self.assertEqual(struct.unpack("<4I", ctypes.string_at(base + 0x2380, 16)), (1, 1, 0, 87))
+                stored, returned, difference = struct.unpack("<qqd", ctypes.string_at(base + 0x2390, 24))
+                self.assertEqual(stored, returned)
+                self.assertLessEqual(before, returned)
+                self.assertLessEqual(returned, int(time.time()))
+                self.assertEqual(difference, -float((1 << 63) - 1))
+
     def test_mapped_crt_pointer_encoding_roundtrips_null_and_function(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "pointer.exe"
@@ -778,22 +837,29 @@ class NativeGateway(unittest.TestCase):
             chain = resolve_unwind_chain(function, lambda at, size: mapped[at:at + size],
                                          lambda begin, end: check_code_targets(image, begin, end - 1))
             self.assertEqual(chain.handler_flags, 3)
-            check_code_targets(image, 0x10c0)
+            check_code_targets(image, 0x10e0)
             with load_fixture(image, mapped, lambda base: patch_image(mapped, image, base, ())) as base:
                 frame = (ctypes.c_uint64 * 16)()
                 args = HandlerInput(base, image.size, base + 0x1000, base + 0x1200,
                                     base + chain.handler_rva, base + chain.handler_data_rva,
                                     base + image.unwind_rva, base + image.entry,
                                     ctypes.addressof(frame), 0xe0000001, 0)
+                from runtime.seh_snapshot import linux_fault
+
+                fault = linux_fault(11, 1, base + image.entry, address=0x1000, trap=14, page_error=2)
+                args.code = fault.code
+                args.argument_count = len(fault.arguments)
+                args.arguments[:len(fault.arguments)] = fault.arguments
                 call = self.library.riko_call_language_handler_fixture
                 for flags in (0, 2):
                     args.flags = flags
                     self.assertEqual(call(ctypes.byref(args)), 1)
-                    state = ctypes.string_at(base + 0x2340, 28)
-                    self.assertEqual(struct.unpack("<I4xQQI", state), (
+                    state = ctypes.string_at(base + 0x2340, 44)
+                    self.assertEqual(struct.unpack("<I4xQQIIQI", state), (
                         flags, ctypes.addressof(frame), base + image.entry, 0x52494b4f,
+                        2, 1, 0xc0000005,
                     ))
-                args.handler = base + 0x10c0
+                args.handler = base + 0x10e0
                 for flags, result in ((0, 0), (1, 0xc0000025), (2, 0xc0000026)):
                     args.flags = flags
                     self.assertEqual(call(ctypes.byref(args)), result)

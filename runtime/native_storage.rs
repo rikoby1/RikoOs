@@ -13,6 +13,15 @@ const MIB: u32 = 1024 * 1024;
 const FACTORY_X2: [u8; 16] = [
     0x11, 0x9d, 0x95, 0x62, 0x5f, 0xd4, 0x84, 0x48, 0xa0, 0xa3, 0xf7, 0x86, 0x2e, 0xa2, 0x43, 0xae,
 ];
+const FILE_X: [u8; 16] = [
+    0x9f, 0x4f, 0x70, 0x43, 0xc6, 0x27, 0x9f, 0x4a, 0x88, 0x15, 0xd1, 0x65, 0x27, 0x89, 0x4d, 0xf4,
+];
+const QUEUE_X1: [u8; 16] = [
+    0x0c, 0xcb, 0x02, 0x3c, 0x50, 0xc0, 0x95, 0x41, 0x99, 0xa1, 0xa1, 0xce, 0x94, 0xba, 0x33, 0xc5,
+];
+const STATUS_X: [u8; 16] = [
+    0x52, 0xd7, 0x66, 0xcd, 0x86, 0x27, 0xf7, 0x44, 0x90, 0x70, 0xe2, 0xa6, 0xfd, 0xad, 0x3f, 0x1b,
+];
 const UNKNOWN: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
 const E_NOINTERFACE: u32 = 0x8000_4002;
 const E_FAIL: u32 = 0x8000_4005;
@@ -28,7 +37,7 @@ struct File {
 
 #[repr(C)]
 struct FileMethods {
-    query_interface: usize,
+    query_interface: extern "win64" fn(&File, usize, usize) -> u32,
     add_ref: extern "win64" fn(&File) -> u32,
     release: extern "win64" fn(&File) -> u32,
 }
@@ -54,8 +63,14 @@ extern "win64" fn release(file: &File) -> u32 {
     count - 1
 }
 
+extern "win64" fn file_query(file: &File, iid: usize, out: usize) -> u32 {
+    query_object(iid, out, FILE_X, ptr::from_ref(file) as usize, || {
+        add_ref(file)
+    })
+}
+
 static FILE: FileMethods = FileMethods {
-    query_interface: 0,
+    query_interface: file_query,
     add_ref,
     release,
 };
@@ -73,17 +88,20 @@ struct QueueDesc {
 struct Status {
     vtable: &'static StatusMethods,
     result: Cell<u32>,
+    references: Cell<u32>,
 }
 
 #[repr(C)]
 struct StatusMethods {
-    reserved: [usize; 3],
+    query_interface: extern "win64" fn(&Status, usize, usize) -> u32,
+    add_ref: extern "win64" fn(&Status) -> u32,
+    release: extern "win64" fn(&Status) -> u32,
     is_complete: extern "win64" fn(&Status, u32) -> bool,
     result: extern "win64" fn(&Status, u32) -> u32,
 }
 
 extern "win64" fn status_result(status: &Status, index: u32) -> u32 {
-    if index == 0 {
+    if index == 0 && status.references.get() != 0 {
         status.result.get()
     } else {
         E_INVALIDARG
@@ -91,11 +109,45 @@ extern "win64" fn status_result(status: &Status, index: u32) -> u32 {
 }
 
 extern "win64" fn is_complete(status: &Status, index: u32) -> bool {
-    index == 0 && status_result(status, index) != E_PENDING
+    index == 0 && status.references.get() != 0 && status_result(status, index) != E_PENDING
+}
+
+fn retain(references: &Cell<u32>) -> u32 {
+    let count = references.get();
+    if count == 0 {
+        return 0;
+    }
+    let Some(next) = count.checked_add(1) else {
+        return 0;
+    };
+    references.set(next);
+    next
+}
+
+fn drop_reference(references: &Cell<u32>) -> u32 {
+    let next = references.get().saturating_sub(1);
+    references.set(next);
+    next
+}
+
+extern "win64" fn status_query(status: &Status, iid: usize, out: usize) -> u32 {
+    query_object(iid, out, STATUS_X, ptr::from_ref(status) as usize, || {
+        status_add_ref(status)
+    })
+}
+
+extern "win64" fn status_add_ref(status: &Status) -> u32 {
+    retain(&status.references)
+}
+
+extern "win64" fn status_release(status: &Status) -> u32 {
+    drop_reference(&status.references)
 }
 
 static STATUS: StatusMethods = StatusMethods {
-    reserved: [0; 3],
+    query_interface: status_query,
+    add_ref: status_add_ref,
+    release: status_release,
     is_complete,
     result: status_result,
 };
@@ -110,11 +162,14 @@ struct Queue<'a> {
     pending_files: Cell<u32>,
     marked: Cell<bool>,
     staging_bytes: Cell<u32>,
+    references: Cell<u32>,
 }
 
 #[repr(C)]
 struct QueueMethods {
-    reserved: [usize; 3],
+    query_interface: extern "win64" fn(&Queue<'_>, usize, usize) -> u32,
+    add_ref: extern "win64" fn(&Queue<'_>) -> u32,
+    release: extern "win64" fn(&Queue<'_>) -> u32,
     enqueue_request: extern "win64" fn(&Queue<'_>, &[u8; REQUEST_SIZE]),
     enqueue_status: extern "win64" fn(&Queue<'_>, &Status, u32),
     fence: usize,
@@ -130,6 +185,9 @@ impl Queue<'_> {
 }
 
 extern "win64" fn enqueue_request(queue: &Queue<'_>, request: &[u8; REQUEST_SIZE]) {
+    if queue.references.get() == 0 {
+        return;
+    }
     let stored = u32::from_le_bytes(request[0x30..0x34].try_into().unwrap());
     if stored > queue.staging_bytes.get() {
         queue.record_error(E_INVALIDARG);
@@ -162,26 +220,61 @@ extern "win64" fn enqueue_request(queue: &Queue<'_>, request: &[u8; REQUEST_SIZE
 }
 
 extern "win64" fn enqueue_status(queue: &Queue<'_>, status: &Status, index: u32) {
-    if !ptr::eq(queue.status, status) || index != 0 || queue.marked.replace(true) {
+    if queue.references.get() == 0 {
+        return;
+    }
+    if !ptr::eq(queue.status, status)
+        || index != 0
+        || queue.marked.get()
+        || status_add_ref(status) == 0
+    {
         queue.record_error(E_INVALIDARG);
         return;
     }
+    queue.marked.set(true);
     status.result.set(E_PENDING);
     queue.record_error((queue.dispatch)(0x20, index.into(), 0, 0, 0, 0, 0));
 }
 
 extern "win64" fn submit(queue: &Queue<'_>) {
+    if queue.references.get() == 0 {
+        return;
+    }
     queue.record_error((queue.dispatch)(0x30, 0, 0, 0, 0, 0, 0));
     for _ in 0..queue.pending_files.replace(0) {
         (queue.file.vtable.release)(queue.file);
     }
     if queue.marked.replace(false) {
         queue.status.result.set(queue.first_error.replace(0));
+        status_release(queue.status);
     }
 }
 
+extern "win64" fn queue_query(queue: &Queue<'_>, iid: usize, out: usize) -> u32 {
+    query_object(iid, out, QUEUE_X1, ptr::from_ref(queue) as usize, || {
+        queue_add_ref(queue)
+    })
+}
+
+extern "win64" fn queue_add_ref(queue: &Queue<'_>) -> u32 {
+    retain(&queue.references)
+}
+
+extern "win64" fn queue_release(queue: &Queue<'_>) -> u32 {
+    if queue.references.get() == 1 && (queue.pending_files.get() != 0 || queue.marked.get()) {
+        submit(queue);
+    }
+    let count = drop_reference(&queue.references);
+    if count == 0 {
+        queue.first_error.set(0);
+    }
+    count
+}
+
 static QUEUE: QueueMethods = QueueMethods {
-    reserved: [0; 3],
+    query_interface: queue_query,
+    add_ref: queue_add_ref,
+    release: queue_release,
     enqueue_request,
     enqueue_status,
     fence: 0,
@@ -219,6 +312,38 @@ fn clear_factory_out(out: usize) -> bool {
     }
     unsafe { ptr::write_unaligned(out as *mut usize, 0) };
     true
+}
+
+fn is_iid(iid: usize, expected: [u8; 16]) -> bool {
+    FIXTURE_FACTORY
+        .with(Cell::get)
+        .and_then(|scope| scoped_iid(scope, iid))
+        == Some(expected)
+}
+
+fn query_object(
+    iid: usize,
+    out: usize,
+    expected: [u8; 16],
+    object: usize,
+    add_ref: impl FnOnce() -> u32,
+) -> u32 {
+    if !clear_factory_out(out) {
+        return E_INVALIDARG;
+    }
+    if (!is_iid(iid, expected) && !is_iid(iid, UNKNOWN)) || add_ref() == 0 {
+        return E_NOINTERFACE;
+    }
+    unsafe { ptr::write_unaligned(out as *mut usize, object) };
+    0
+}
+
+fn correct_object_iid(factory: &Factory<'_>, iid: *const u8, expected: [u8; 16]) -> bool {
+    if factory.mapped {
+        is_iid(iid as usize, expected)
+    } else {
+        iid.is_null()
+    }
 }
 
 extern "win64" fn get_factory(iid: usize, out: usize) -> u32 {
@@ -284,7 +409,6 @@ struct Factory<'a> {
     path: *const u16,
     mapped: bool,
     references: Cell<u32>,
-    queue_created: Cell<bool>,
 }
 
 #[repr(C)]
@@ -292,8 +416,8 @@ struct FactoryMethods {
     query_interface: extern "win64" fn(&Factory<'_>, usize, usize) -> u32,
     add_ref: extern "win64" fn(&Factory<'_>) -> u32,
     release: extern "win64" fn(&Factory<'_>) -> u32,
+    unsupported_create_queue: usize,
     open_file: for<'a> extern "win64" fn(&Factory<'a>, *const u16, *const u8, *mut usize) -> u32,
-    unused_after_open: usize,
     create_status: for<'a> extern "win64" fn(
         &Factory<'a>,
         u32,
@@ -331,7 +455,10 @@ extern "win64" fn open_file<'a>(
     if factory.queue.staging_bytes.get() == 0 {
         return E_INVALIDARG;
     }
-    if !ptr::eq(path, factory.path) || !iid.is_null() || file.references.get() != 0 {
+    if !correct_object_iid(factory, iid, FILE_X) {
+        return E_NOINTERFACE;
+    }
+    if !ptr::eq(path, factory.path) || file.references.get() != 0 {
         return E_INVALIDARG;
     }
     let mut handle = 0u32;
@@ -360,13 +487,18 @@ extern "win64" fn create_status<'a>(
     factory: &Factory<'a>,
     capacity: u32,
     _name: *const u8,
-    _iid: *const u8,
+    iid: *const u8,
     out: &mut Option<&'a Status>,
 ) -> u32 {
     *out = None;
-    if capacity != 1 {
+    if !correct_object_iid(factory, iid, STATUS_X) {
+        return E_NOINTERFACE;
+    }
+    if capacity != 1 || factory.queue.status.references.get() != 0 {
         return E_INVALIDARG;
     }
+    factory.queue.status.references.set(1);
+    factory.queue.status.result.set(0);
     *out = Some(factory.queue.status);
     0
 }
@@ -374,14 +506,23 @@ extern "win64" fn create_status<'a>(
 extern "win64" fn create_queue<'a>(
     factory: &Factory<'a>,
     desc: &QueueDesc,
-    _iid: *const u8,
+    iid: *const u8,
     out: &mut Option<&'a Queue<'a>>,
 ) -> u32 {
     *out = None;
-    if desc.capacity < 2 || factory.queue.staging_bytes.get() == 0 {
+    if !correct_object_iid(factory, iid, QUEUE_X1) {
+        return E_NOINTERFACE;
+    }
+    if desc.source_type != 0 || desc.extra != 1 {
+        return 0x8000_4001;
+    }
+    if desc.capacity < 2
+        || factory.queue.staging_bytes.get() == 0
+        || factory.queue.references.get() != 0
+    {
         return E_INVALIDARG;
     }
-    factory.queue_created.set(true);
+    factory.queue.references.set(1);
     *out = Some(factory.queue);
     0
 }
@@ -390,7 +531,7 @@ extern "win64" fn set_staging(factory: &Factory<'_>, bytes: u32) -> u32 {
     if bytes % MIB != 0 || !matches!(bytes / MIB, 0 | 16 | 20 | 24 | 28 | 32) {
         return E_INVALIDARG;
     }
-    if factory.queue_created.get() || factory.file.references.get() != 0 {
+    if factory.queue.references.get() != 0 || factory.file.references.get() != 0 {
         return E_FAIL;
     }
     factory.queue.staging_bytes.set(bytes);
@@ -401,8 +542,8 @@ static FACTORY: FactoryMethods = FactoryMethods {
     query_interface: factory_query,
     add_ref: factory_add_ref,
     release: factory_release,
+    unsupported_create_queue: 0,
     open_file,
-    unused_after_open: 0,
     create_status,
     unused_before_staging: [0; 2],
     set_staging,
@@ -419,6 +560,7 @@ fn with_factory<T>(
     let status = Status {
         vtable: black_box(&STATUS),
         result: Cell::new(0),
+        references: Cell::new(0),
     };
     let file = File {
         vtable: black_box(&FILE),
@@ -435,6 +577,7 @@ fn with_factory<T>(
         pending_files: Cell::new(0),
         marked: Cell::new(false),
         staging_bytes: Cell::new(32 * MIB),
+        references: Cell::new(0),
     };
     let factory = Factory {
         vtable: black_box(&FACTORY),
@@ -443,9 +586,12 @@ fn with_factory<T>(
         path,
         mapped,
         references: Cell::new(0),
-        queue_created: Cell::new(false),
     };
     let result = run(&factory);
+    if queue.references.get() != 0 {
+        queue.references.set(1);
+        queue_release(&queue);
+    }
     if file.references.get() != 0 {
         // The gateway's scope owns the fixture even if the guest omitted Release.
         file.references.set(1);
@@ -534,7 +680,7 @@ fn submit_fixture(factory: &Factory<'_>, request: &[u8; REQUEST_SIZE]) -> u32 {
 
 const _: () = {
     assert!(std::mem::offset_of!(FileMethods, release) == 0x10);
-    assert!(std::mem::offset_of!(FactoryMethods, open_file) == 0x18);
+    assert!(std::mem::offset_of!(FactoryMethods, open_file) == 0x20);
     assert!(std::mem::offset_of!(QueueMethods, enqueue_request) == 0x18);
     assert!(std::mem::offset_of!(QueueMethods, enqueue_status) == 0x20);
     assert!(std::mem::offset_of!(QueueMethods, submit) == 0x30);

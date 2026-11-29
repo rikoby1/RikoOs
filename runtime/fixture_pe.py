@@ -234,7 +234,10 @@ def make_storage_fixture(physical_imports=()):
     path = "D:\\fixture.bin\0".encode("utf-16-le")
     factory_x2 = bytes.fromhex("119d95625fd48448a0a3f7862ea243ae")
     iunknown = bytes.fromhex("0000000000000000c000000000000046")
-    identifiers = factory_x2 + bytes(16) + factory_x2 + iunknown
+    file_x = bytes.fromhex("9f4f7043c6279f4a8815d16527894df4")
+    queue_x1 = bytes.fromhex("0ccb023c50c0954199a1a1ce94ba33c5")
+    status_x = bytes.fromhex("52d766cd8627f7449070e2a6fdad3f1b")
+    identifiers = factory_x2 + bytes(16) + factory_x2 + iunknown + file_x + queue_x1 + status_x
     def build(emit, relative, call):
         _storage_entry(emit, relative, call, physical=bool(physical_imports))
 
@@ -288,18 +291,19 @@ def _storage_entry(emit, relative, call, *, physical):
 
     relative("48 8b 0d", 0x2350)  # Factory this pointer.
     relative("48 8d 15", 0x3000)
-    emit("45 31 c0")  # Fixture OpenFile accepts a null interface marker.
+    relative("4c 8d 05", 0x3080)
     relative("4c 8d 0d", 0x2358)
-    emit("48 8b 01 ff 50 18")  # Factory vtable OpenFile.
+    emit("48 8b 01 ff 50 20")  # Factory vtable OpenFile.
     emit("85 c0 74 05 48 83 c4 28 c3")
     relative("48 8b 0d", 0x2350)
     relative("48 8d 15", 0x2380)
-    emit("45 31 c0")
+    relative("4c 8d 05", 0x3090)
     relative("4c 8d 0d", 0x2360)
     emit("48 8b 01 ff 50 50")  # CreateQueue.
     emit("85 c0 74 05 48 83 c4 28 c3")
     relative("48 8b 0d", 0x2350)
-    emit("ba 01 00 00 00 45 31 c0 45 31 c9")
+    emit("ba 01 00 00 00 45 31 c0")
+    relative("4c 8d 0d", 0x30a0)
     relative("48 8d 05", 0x2368)
     emit("48 89 44 24 20 48 8b 01 ff 50 28")  # CreateStatusArray.
     emit("85 c0 74 05 48 83 c4 28 c3")
@@ -307,6 +311,23 @@ def _storage_entry(emit, relative, call, *, physical):
     relative("48 8b 0d", 0x2350)
     emit("ba 00 00 00 01 48 8b 01 ff 50 40")  # Reject changes while a queue exists.
     relative("89 05", 0x22e0)
+
+    # Each returned COM object recognizes its own IID and rejects another kind.
+    for source, iid, record in ((0x2358, 0x3080, 0x2240),
+                                (0x2360, 0x3090, 0x2258), (0x2368, 0x30a0, 0x2270)):
+        relative("48 8b 0d", source)
+        relative("48 8d 15", iid)
+        relative("4c 8d 05", record)
+        emit("48 8b 01 ff 10")
+        relative("89 05", record + 8)
+        relative("48 8b 0d", source)
+        emit("48 8b 01 ff 50 10")
+        relative("89 05", record + 12)
+        relative("48 8b 0d", source)
+        relative("48 8d 15", 0x3040)  # FactoryX2 never identifies child objects.
+        relative("4c 8d 05", record + 16)
+        emit("48 8b 01 ff 10")
+        relative("89 05", 0x2288 + (record - 0x2240) // 6)
 
     relative("48 8b 05", 0x2358)
     relative("48 89 05", 0x23c0)  # Request source is the COM file pointer.
@@ -390,6 +411,33 @@ def make_pointer_fixture(imports):
             emit("48 89 c1")
             call("DecodePointer")
             relative("48 89 05", decoded)
+        emit("31 c0 48 83 c4 28 c3")
+
+    return _make_extended_fixture(imports, b"", entry)
+
+
+def make_calendar_fixture(imports):
+    def entry(emit, relative, call):
+        emit("48 83 ec 28")
+        relative("48 8d 0d", 0x2340)
+        call("GetLocalTime")
+        for name, source, target, result in (
+            ("SystemTimeToFileTime", 0x2300, 0x2350, 0x2380),
+            ("FileTimeToSystemTime", 0x2350, 0x2360, 0x2384),
+            ("SystemTimeToFileTime", 0x2310, 0x2358, 0x2388),
+        ):
+            relative("48 8d 0d", source)
+            relative("48 8d 15", target)
+            call(name)
+            relative("89 05", result)
+        call("GetLastError")
+        relative("89 05", 0x238c)
+        relative("48 8d 0d", 0x2390)
+        call("_time64")
+        relative("48 89 05", 0x2398)
+        emit("48 c7 c1 00 00 00 00 48 ba ff ff ff ff ff ff ff 7f")
+        call("_difftime64")
+        relative("f2 0f 11 05", 0x23a0)
         emit("31 c0 48 83 c4 28 c3")
 
     return _make_extended_fixture(imports, b"", entry)
@@ -565,6 +613,30 @@ def make_unwind_fixture(imports, *, unsorted=False):
     return bytes(data)
 
 
+def make_process_exit_fixture(imports):
+    def entry(emit, relative, call):
+        emit("48 83 ec 28 b9 25 00 00 00")
+        call("_set_errno")
+        call("_errno")
+        emit("8b 00")
+        relative("89 05", 0x2344)
+        for handler, result in ((0x1200, 0x2348), (0x1220, 0x234c), (0x2000, 0x2350)):
+            relative("48 8d 0d", handler)
+            call("_crt_atexit")
+            relative("89 05", result)
+        emit("31 c0 48 83 c4 28 c3")
+
+    data = bytearray(_make_extended_fixture(imports, bytes(32), entry, text_size=0x400))
+    for rva, digit in ((0x1200, 1), (0x1220, 2)):
+        # Append the digit to the guest record.
+        insn = bytes.fromhex("8b 05") + struct.pack("<i", 0x2340 - (rva + 6))
+        insn += bytes((0x6b, 0xc0, 10, 0x83, 0xc0, digit))
+        insn += bytes.fromhex("89 05") + struct.pack("<i", 0x2340 - (rva + 18)) + b"\xc3"
+        offset = 0x200 + rva - 0x1000
+        data[offset:offset + len(insn)] = insn
+    return bytes(data)
+
+
 def make_module_unwind_fixture(imports):
     def entry(emit, relative, call):
         emit("48 83 ec 28")
@@ -596,12 +668,13 @@ def make_language_handler_fixture():
     for opcode, rva in (
         ("8b 41 04 89 05", 0x2340), ("48 89 15", 0x2348),
         ("49 8b 80 f8 00 00 00 48 89 05", 0x2350), ("49 8b 41 38 8b 00 89 05", 0x2358),
+        ("8b 41 18 89 05", 0x235c), ("48 8b 41 20 48 89 05", 0x2360), ("8b 01 89 05", 0x2368),
     ):
         handler.extend(bytes.fromhex(opcode))
         handler.extend(struct.pack("<i", rva - (0x1080 + len(handler) + 4)))
     handler.extend(bytes.fromhex("b8 01 00 00 00 c3"))
     data[0x280:0x280 + len(handler)] = handler
-    data[0x2c0:0x2c3] = bytes.fromhex("31 c0 c3")  # Separate continuation disposition.
+    data[0x2e0:0x2e3] = bytes.fromhex("31 c0 c3")  # Separate continuation disposition.
     return bytes(data)
 
 

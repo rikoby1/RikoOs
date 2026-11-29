@@ -158,11 +158,11 @@ pub extern "C" fn riko_fixture_import() -> usize {
 #[no_mangle]
 pub extern "C" fn riko_win32_export(id: u32) -> usize {
     match id {
-        1..=6 | 19..=21 | 29 | 55..=56 | 120..=124 => native_win32::address(id),
+        1..=6 | 19..=21 | 29 | 55..=56 | 120..=124 | 152..=156 => native_win32::address(id),
         7..=11 => native_files::address(id),
         24..=25 | 28 => native_vmem::address(id),
         26..=27 => native_xmem::address(id),
-        30..=36 | 84..=86 => native_crt::address(id),
+        30..=36 | 84..=86 | 157..=158 => native_crt::address(id),
         37 | 119 => native_unwind::address(id),
         38..=40 => native_modules::address(id),
         41..=54 | 128..=151 => native_math::address(id),
@@ -328,6 +328,7 @@ pub unsafe extern "C" fn riko_start_chain_fixture(
                             let start: extern "win64" fn() -> u32 =
                                 unsafe { std::mem::transmute(base + entry) };
                             let result = start();
+                            native_crt::run_normal_exit();
                             for module in modules.iter().rev() {
                                 unsafe { module.notify(0, reserved) };
                             }
@@ -393,7 +394,7 @@ pub extern "C" fn riko_fixture_factory_export() -> usize {
 
 /// # Safety
 /// Only for the sealed storage PE fixture. path_rva must point to exactly the
-/// fixture's 15 UTF-16 code units, and iid_rva to a 64-byte readable IID span.
+/// fixture's 15 UTF-16 code units, and iid_rva to a 112-byte readable IID span.
 #[no_mangle]
 pub unsafe extern "C" fn riko_start_storage_fixture(
     base: usize,
@@ -408,7 +409,7 @@ pub unsafe extern "C" fn riko_start_storage_fixture(
     let (Some(path), Some(iid)) = (base.checked_add(path_rva), base.checked_add(iid_rva)) else {
         return 0x8007_0057;
     };
-    let Some(iid_end) = iid.checked_add(64) else {
+    let Some(iid_end) = iid.checked_add(112) else {
         return 0x8007_0057;
     };
     native_storage::with_mapped_factory(dispatch, path, iid, iid_end, || unsafe {

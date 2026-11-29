@@ -3,7 +3,8 @@ import struct
 import sys
 import unittest
 
-from runtime.amd64_unwind import decode_unwind_info, resolve_unwind_chain, unwind_epilogue, unwind_prologue_or_body
+from runtime.amd64_unwind import (Caller, FrameSite, decode_unwind_info, resolve_unwind_chain,
+                                  unwind_epilogue, unwind_prologue_or_body, walk_guest_stack)
 
 
 PUSH_AND_ALLOC = bytes((1, 5, 2, 0, 5, 0x42, 1, 0x30))
@@ -104,6 +105,50 @@ class UnwindTests(unittest.TestCase):
                 image[rva] = original
                 if rva == 0x214:
                     image[0x215] = 4
+
+    def test_walk_cross_module_chained_frame_leaf_and_epilogue(self):
+        main, dll = 0x140000000, 0x180000000
+        code = bytearray(b"\x90" * 0x300)
+        # Chained region saves RSI, primary region previously allocated 16 bytes.
+        code[0x100:0x114] = bytes((0x21, 4, 2, 0, 4, 0x64, 1, 0)) + struct.pack(
+            "<III", 0x20, 0x40, 0x114,
+        )
+        code[0x114:0x120] = bytes((0x19, 4, 1, 0, 4, 0x12, 0, 0)) + struct.pack("<I", 0x90)
+        code[0x73:0x78] = bytes.fromhex("48 83 c4 08 c3")
+        code[0x120:0x128] = bytes((1, 4, 1, 0, 4, 2, 0, 0))
+
+        def read(at, size):
+            return bytes(code[at:at + size])
+
+        def executable(begin, end):
+            if not 0 <= begin < end <= 0x100:
+                raise ValueError("not code")
+
+        def locate(pc):
+            sites = {
+                main + 0x48: (main, (0x40, 0x60, 0x100)),
+                dll + 0x30: (dll, None),
+                dll + 0x73: (dll, (0x60, 0x80, 0x120)),
+            }
+            if pc in sites:
+                base, function = sites[pc]
+                return FrameSite(base, function, read, executable)
+            return None
+
+        stack = struct.pack("<6Q", 0, 99, dll + 0x30, dll + 0x73, 0, 0)
+        initial = Caller(main + 0x48, 0x1000, {})
+        frames = walk_guest_stack(initial, locate, stack_base=0x1000, stack=stack)
+        self.assertEqual([frame.image_base for frame in frames], [main, dll, dll])
+        self.assertEqual([frame.context.rsp for frame in frames], [0x1000, 0x1018, 0x1020])
+        self.assertEqual(frames[0].handler.handler_rva, 0x90)
+        self.assertEqual(frames[1].context.registers[6], 99)
+        self.assertIsNone(frames[2].handler)
+        with self.assertRaisesRegex(ValueError, "depth exceeded"):
+            walk_guest_stack(initial, locate, stack_base=0x1000, stack=stack, max_frames=2)
+        with self.assertRaisesRegex(ValueError, "outside the stack"):
+            walk_guest_stack(initial, locate, stack_base=0x1000, stack=stack[:24])
+        with self.assertRaisesRegex(ValueError, "outside owned"):
+            walk_guest_stack(Caller(1, 0x1000, {}), locate, stack_base=0x1000, stack=stack)
 
     @unittest.skipUnless(sys.platform == "win32" and ctypes.sizeof(ctypes.c_void_p) == 8,
                          "Windows AMD64 unwind reference required")

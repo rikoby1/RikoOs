@@ -224,6 +224,7 @@ extern "win64" fn precise_system_time(out: usize) {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct WinSystemTime {
     year: u16,
     month: u16,
@@ -236,23 +237,38 @@ struct WinSystemTime {
 }
 
 #[cfg(windows)]
-fn utc_now() -> Option<WinSystemTime> {
+fn calendar_now(local: bool) -> Option<WinSystemTime> {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetSystemTime(out: *mut WinSystemTime);
+        fn GetLocalTime(out: *mut WinSystemTime);
     }
     let mut result = std::mem::MaybeUninit::uninit();
     unsafe {
-        GetSystemTime(result.as_mut_ptr());
+        if local {
+            GetLocalTime(result.as_mut_ptr());
+        } else {
+            GetSystemTime(result.as_mut_ptr());
+        }
         Some(result.assume_init())
     }
 }
 
 #[cfg(target_os = "linux")]
-fn utc_now() -> Option<WinSystemTime> {
+fn calendar_now(local: bool) -> Option<WinSystemTime> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let now = SystemTime::now();
+    let millis = match now.duration_since(UNIX_EPOCH) {
+        Ok(after) => after.as_millis() as i128,
+        Err(before) => -(before.duration().as_nanos().div_ceil(1_000_000) as i128),
+    };
+    calendar_at(millis, local)
+}
+
+#[cfg(target_os = "linux")]
+fn calendar_at(millis: i128, local: bool) -> Option<WinSystemTime> {
     use std::ffi::{c_char, c_long};
     use std::mem::MaybeUninit;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[repr(C)]
     struct Tm {
@@ -271,16 +287,13 @@ fn utc_now() -> Option<WinSystemTime> {
 
     extern "C" {
         fn gmtime_r(seconds: *const i64, result: *mut Tm) -> *mut Tm;
+        fn localtime_r(seconds: *const i64, result: *mut Tm) -> *mut Tm;
     }
 
-    let now = SystemTime::now();
-    let millis = match now.duration_since(UNIX_EPOCH) {
-        Ok(after) => after.as_millis() as i128,
-        Err(before) => -(before.duration().as_nanos().div_ceil(1_000_000) as i128),
-    };
     let seconds = i64::try_from(millis.div_euclid(1000)).ok()?;
     let mut tm = MaybeUninit::uninit();
-    if unsafe { gmtime_r(&seconds, tm.as_mut_ptr()) }.is_null() {
+    let convert = if local { localtime_r } else { gmtime_r };
+    if unsafe { convert(&seconds, tm.as_mut_ptr()) }.is_null() {
         return None;
     }
     let tm = unsafe { tm.assume_init() };
@@ -296,16 +309,142 @@ fn utc_now() -> Option<WinSystemTime> {
     })
 }
 
-extern "win64" fn get_system_time(out: usize) {
+fn store_calendar_now(out: usize, local: bool) {
     if !writable(out, std::mem::size_of::<WinSystemTime>()) {
         set_last_error(998);
         return;
     }
-    if let Some(value) = utc_now() {
+    if let Some(value) = calendar_now(local) {
         unsafe { std::ptr::write_unaligned(out as *mut WinSystemTime, value) };
     } else {
         set_last_error(31);
     }
+}
+
+extern "win64" fn get_system_time(out: usize) {
+    store_calendar_now(out, false);
+}
+
+extern "win64" fn get_local_time(out: usize) {
+    store_calendar_now(out, true);
+}
+
+const EPOCH_TICKS: i128 = 116_444_736_000_000_000;
+const TICKS_PER_MILLISECOND: i128 = 10_000;
+
+fn calendar_ticks(input: WinSystemTime) -> Option<u64> {
+    let year = i128::from(input.year);
+    let monthly_days = [
+        31,
+        28 + u16::from(year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)),
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    let month = usize::from(input.month.checked_sub(1)?);
+    let max_day = *monthly_days.get(month)?;
+    if year < 1601
+        || !(1..=max_day).contains(&input.day)
+        || input.hour > 23
+        || input.minute > 59
+        || input.second > 59
+        || input.milliseconds > 999
+    {
+        return None;
+    }
+    let leaps = |through| through / 4 - through / 100 + through / 400;
+    let days = (year - 1601) * 365 + leaps(year - 1) - leaps(1600)
+        + monthly_days[..month]
+            .iter()
+            .map(|&n| i128::from(n))
+            .sum::<i128>()
+        + i128::from(input.day - 1);
+    let seconds = days * 86_400
+        + i128::from(input.hour) * 3600
+        + i128::from(input.minute) * 60
+        + i128::from(input.second);
+    let ticks = (seconds * 1000 + i128::from(input.milliseconds)) * TICKS_PER_MILLISECOND;
+    (ticks <= i128::from(i64::MAX)).then_some(ticks as u64)
+}
+
+#[cfg(windows)]
+fn calendar_from_ticks(ticks: u64) -> Option<WinSystemTime> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn FileTimeToSystemTime(input: *const u64, output: *mut WinSystemTime) -> i32;
+    }
+    let mut result = std::mem::MaybeUninit::uninit();
+    if unsafe { FileTimeToSystemTime(&ticks, result.as_mut_ptr()) } == 0 {
+        return None;
+    }
+    Some(unsafe { result.assume_init() })
+}
+
+#[cfg(target_os = "linux")]
+fn calendar_from_ticks(ticks: u64) -> Option<WinSystemTime> {
+    if ticks > i64::MAX as u64 {
+        return None;
+    }
+    calendar_at(
+        (i128::from(ticks) - EPOCH_TICKS).div_euclid(TICKS_PER_MILLISECOND),
+        false,
+    )
+}
+
+extern "win64" fn filetime_to_system(input: usize, output: usize) -> i32 {
+    if !writable(input, 8) || !writable(output, std::mem::size_of::<WinSystemTime>()) {
+        set_last_error(998);
+        return 0;
+    }
+    let ticks = unsafe { std::ptr::read_unaligned(input as *const u64) };
+    let Some(calendar) = calendar_from_ticks(ticks) else {
+        set_last_error(87);
+        return 0;
+    };
+    unsafe { std::ptr::write_unaligned(output as *mut WinSystemTime, calendar) };
+    1
+}
+
+extern "win64" fn system_to_filetime(input: usize, output: usize) -> i32 {
+    if !writable(input, std::mem::size_of::<WinSystemTime>()) || !writable(output, 8) {
+        set_last_error(998);
+        return 0;
+    }
+    let input = unsafe { std::ptr::read_unaligned(input as *const WinSystemTime) };
+    let Some(ticks) = calendar_ticks(input) else {
+        set_last_error(87);
+        return 0;
+    };
+    write_integer(output, ticks)
+}
+
+extern "win64" fn time64(out: usize) -> i64 {
+    let mut seconds = filetime(false).map_or(-1, |ticks| {
+        let seconds = (i128::from(ticks) - EPOCH_TICKS).div_euclid(10_000_000);
+        if (0..=32_535_215_999).contains(&seconds) {
+            seconds as i64
+        } else {
+            -1
+        }
+    });
+    if out != 0 && write_integer(out, seconds as u64) == 0 {
+        seconds = -1;
+    }
+    if seconds == -1 {
+        super::native_crt::set_errno(22);
+    }
+    seconds
+}
+
+extern "win64" fn difftime64(end: i64, start: i64) -> f64 {
+    (i128::from(end) - i128::from(start)) as f64
 }
 
 extern "win64" fn sleep(milliseconds: u32) {
@@ -337,6 +476,11 @@ pub fn address(id: u32) -> usize {
         122 => processor_feature as extern "win64" fn(u32) -> i32 as usize,
         123 => encode_pointer as extern "win64" fn(usize) -> usize as usize,
         124 => decode_pointer as extern "win64" fn(usize) -> usize as usize,
+        152 => get_local_time as extern "win64" fn(usize) as usize,
+        153 => filetime_to_system as extern "win64" fn(usize, usize) -> i32 as usize,
+        154 => system_to_filetime as extern "win64" fn(usize, usize) -> i32 as usize,
+        155 => time64 as extern "win64" fn(usize) -> i64 as usize,
+        156 => difftime64 as extern "win64" fn(i64, i64) -> f64 as usize,
         _ => 0,
     }
 }

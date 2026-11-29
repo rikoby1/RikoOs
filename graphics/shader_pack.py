@@ -8,6 +8,7 @@ import struct
 
 from runtime.stream import StreamError, inflate_exact
 
+from .rdna2_exports import PARAMETER0, POSITION0, PRIMITIVE, candidate_exports
 from .rdna2_scalar import UnsupportedInstruction, lower
 from .rdna2_wave import COMPUTE_SHADER
 from .shader_container import MAX_CONTAINER, ShaderFormatError, extract_native_stages
@@ -66,6 +67,7 @@ def summarize(path, limit=16):
         prefix = source.read(PREFIX_LIMIT)
     stats = Counter()
     rejected = Counter()
+    exports = Counter()
     for payload in shader_records(prefix, limit):
         stats["dxbc_records"] += 1
         try:
@@ -80,12 +82,21 @@ def summarize(path, limit=16):
             stats[f"dxil_kind_{stage.shader_kind}"] += 1
             if stage.shader_kind == COMPUTE_SHADER and stage.wave_size == 64:
                 stats["wave64_compute_stages"] += 1
+            if stage.shader_kind in (1, 13):
+                targets = {item.target for item in candidate_exports(stage.code)}
+                for label, present in (
+                    ("pos0", POSITION0 in targets), ("primitive", PRIMITIVE in targets),
+                    ("parameter", any(target >= PARAMETER0 for target in targets)),
+                ):
+                    if present:
+                        exports[f"kind_{stage.shader_kind}_{label}"] += 1
             try:
                 lower(stage.code)
                 stats["supported_scalar_stages"] += 1
             except (UnsupportedInstruction, ValueError):
                 stats["unsupported_scalar_stages"] += 1
-    return {"prefix_bytes": len(prefix), "records": dict(stats), "format_rejections": dict(rejected)}
+    return {"prefix_bytes": len(prefix), "records": dict(stats), "format_rejections": dict(rejected),
+            "stages_with_export_candidates": dict(exports)}
 
 
 def main():

@@ -18,16 +18,29 @@ thread_local! {
     static ERRNO: Cell<i32> = const { Cell::new(0) };
     static IMAGES: RefCell<Vec<ImageRanges>> = const { RefCell::new(Vec::new()) };
     static EXIT_TABLES: RefCell<Option<HashMap<usize, Vec<usize>>>> = const { RefCell::new(None) };
+    static NORMAL_EXIT: RefCell<Option<NormalExit>> = const { RefCell::new(None) };
     static INVALID_TABLE: Cell<bool> = const { Cell::new(false) };
 }
 
-struct Restore(Vec<ImageRanges>, bool, Option<HashMap<usize, Vec<usize>>>);
+#[derive(Default)]
+struct NormalExit {
+    queued: Vec<usize>,
+    total: usize,
+}
+
+struct Restore(
+    Vec<ImageRanges>,
+    bool,
+    Option<HashMap<usize, Vec<usize>>>,
+    Option<NormalExit>,
+);
 
 impl Drop for Restore {
     fn drop(&mut self) {
         IMAGES.with(|images| images.replace(std::mem::take(&mut self.0)));
         INVALID_TABLE.with(|fault| fault.set(self.1));
         EXIT_TABLES.with(|tables| tables.replace(self.2.take()));
+        NORMAL_EXIT.with(|exit| exit.replace(self.3.take()));
     }
 }
 
@@ -36,6 +49,7 @@ pub fn with_images(images: Vec<ImageRanges>, run: impl FnOnce() -> u32) -> u32 {
         IMAGES.with(|active| active.replace(images)),
         INVALID_TABLE.with(|fault| fault.replace(false)),
         EXIT_TABLES.with(|tables| tables.replace(Some(HashMap::new()))),
+        NORMAL_EXIT.with(|exit| exit.replace(Some(NormalExit::default()))),
     );
     let result = run();
     if INVALID_TABLE.with(Cell::get) {
@@ -192,15 +206,17 @@ extern "win64" fn initialize_onexit_table(table: usize) -> i32 {
     })
 }
 
+fn owned_callback(callback: usize) -> bool {
+    IMAGES.with(|images| {
+        images
+            .borrow()
+            .iter()
+            .any(|image| (image.code.0..image.code.1).contains(&callback))
+    })
+}
+
 extern "win64" fn register_onexit_function(table: usize, callback: usize) -> i32 {
-    if !valid_exit_table(table)
-        || !IMAGES.with(|images| {
-            images
-                .borrow()
-                .iter()
-                .any(|image| (image.code.0..image.code.1).contains(&callback))
-        })
-    {
+    if !valid_exit_table(table) || !owned_callback(callback) {
         return -1;
     }
     EXIT_TABLES.with(|tables| {
@@ -235,6 +251,41 @@ extern "win64" fn execute_onexit_table(table: usize) -> i32 {
     0
 }
 
+extern "win64" fn crt_atexit(callback: usize) -> i32 {
+    if !owned_callback(callback) {
+        return -1;
+    }
+    NORMAL_EXIT.with(|exit| {
+        let mut scope = exit.borrow_mut();
+        let Some(exit) = scope.as_mut() else {
+            return -1;
+        };
+        if exit.total == MAX_INITIALIZERS || exit.queued.try_reserve(1).is_err() {
+            return -1;
+        }
+        exit.total += 1;
+        exit.queued.push(callback);
+        0
+    })
+}
+
+pub fn run_normal_exit() {
+    loop {
+        let next = NORMAL_EXIT.with(|exit| exit.borrow_mut().as_mut()?.queued.pop());
+        let Some(address) = next else {
+            NORMAL_EXIT.with(|exit| exit.replace(None));
+            return;
+        };
+        let callback: extern "win64" fn() = unsafe { std::mem::transmute(address) };
+        callback();
+    }
+}
+
+extern "win64" fn guest_set_errno(value: i32) -> i32 {
+    set_errno(value);
+    0
+}
+
 pub fn address(id: u32) -> usize {
     match id {
         30 => initterm_e as extern "win64" fn(usize, usize) -> i32 as usize,
@@ -247,6 +298,8 @@ pub fn address(id: u32) -> usize {
         84 => initialize_onexit_table as extern "win64" fn(usize) -> i32 as usize,
         85 => register_onexit_function as extern "win64" fn(usize, usize) -> i32 as usize,
         86 => execute_onexit_table as extern "win64" fn(usize) -> i32 as usize,
+        157 => crt_atexit as extern "win64" fn(usize) -> i32 as usize,
+        158 => guest_set_errno as extern "win64" fn(i32) -> i32 as usize,
         _ => 0,
     }
 }

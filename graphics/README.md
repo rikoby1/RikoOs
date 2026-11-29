@@ -62,3 +62,9 @@ Run `python -c "from graphics.check import build; import subprocess; subprocess.
 ### Graphics pipeline libraries with an original vertex entry
 
 Use `python -m graphics.check_title_vertex <local-shaders.rpf> --pipeline-library`. On a supporting device the test builds four libraries and links the executable Vulkan pipeline. Other devices print their monolithic fallback. The overall library test requires at least one linked pipeline. The original vertex program runs with a reference fragment shader and analytic pixel verification. Guest register-packet reconstruction and persistent cache measurements are open.
+
+## Integrated DirectStorage, RDNA2 and Vulkan test
+
+Run `python -m graphics.check_integration` from the repository root. The test stages a synthetic compressed payload through the native DirectStorage queue, checks cancellation of a decoy request, and reads the draw records and DXBC/XDAT shader stages. A translated Wave64 compute stage reads lanes 47 and 15 and writes two indirect draw counts. An explicit Vulkan buffer barrier orders the compute writes before the indirect reads. The two graphics pipelines bind distinct material descriptors.
+
+On Windows AMD64, Radeon and RTX 3050 Laptop each matched 12,288 reference pixels with zero Vulkan validation errors. Both wrong-lane pairs suppressed the intended draws on NVIDIA and changed 3,456 pixels each. Physical Linux has passed the basic Vulkan probe. This integrated test still needs a Linux run.

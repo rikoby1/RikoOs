@@ -9,6 +9,26 @@ def encode(*words):
 
 
 class ScalarTests(unittest.TestCase):
+    def test_signed_add_sub_uses_wrapping_result_and_signed_overflow(self):
+        for opcode, operator, other_delta in (
+            (0x81000000, "+", "1u ^ signed_result0"), (0x81800000, "-", "0x7fffffffu ^ 1u"),
+        ):
+            with self.subTest(opcode=opcode):
+                shader = lower(encode(opcode | 0x81ff, 0x7fffffff, 0xbf810000))
+                self.assertEqual(shader, [
+                    f"uint signed_result0 = 0x7fffffffu {operator} 1u;",
+                    f"uint scc = uint((((0x7fffffffu ^ signed_result0) & ({other_delta})) & 0x80000000u) != 0u);",
+                    "uint s0 = signed_result0;",
+                ])
+
+    def test_signed_multiply_keeps_low_word_and_preserves_scc(self):
+        shader = lower(encode(0xbf008080, 0x9300ffff, 0xffffffff, 0xbe8103fd, 0xbf810000))
+        self.assertEqual(shader, [
+            "uint scc = uint(0u == 0u);", "uint s0 = 0xffffffffu * 0xffffffffu;", "uint s1 = scc;",
+        ])
+        with self.assertRaisesRegex(UnsupportedInstruction, "Uninitialized SCC"):
+            lower(encode(0x93008281, 0x85008182, 0xbf810000))
+
     def test_shared_literal_and_carry(self):
         shader = lower(encode(0x8000ffff, 0xffffffff, 0xbe8103fd, 0xbf810000))
         self.assertEqual(shader, ["uint sum0 = 0xffffffffu + 0xffffffffu;",
@@ -67,6 +87,19 @@ class ScalarTests(unittest.TestCase):
         ])
         with self.assertRaisesRegex(UnsupportedInstruction, "Uninitialized SCC"):
             lower(encode(0x85008182, 0xbf810000))
+
+    def test_minmax_sets_scc_from_strict_signed_or_unsigned_comparison(self):
+        for opcode, comparison in (
+            (0x83000000, "int(0xffffffffu) < int(2u)"),
+            (0x83800000, "0xffffffffu < 2u"),
+            (0x84000000, "int(0xffffffffu) > int(2u)"),
+            (0x84800000, "0xffffffffu > 2u"),
+        ):
+            with self.subTest(opcode=opcode):
+                self.assertEqual(lower(encode(opcode | 0x82c1, 0xbe8103fd, 0xbf810000)), [
+                    f"uint choice0 = ({comparison}) ? 0xffffffffu : 2u;",
+                    f"uint scc = uint({comparison});", "uint s0 = choice0;", "uint s1 = scc;",
+                ])
 
     def test_32_bit_bitwise_operators_and_shift_counts(self):
         for opcode, expression in (

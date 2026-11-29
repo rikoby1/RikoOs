@@ -4,13 +4,13 @@
 layout(local_size_x = 32) in;
 layout(triangles, max_vertices = 3, max_primitives = 1) out;
 
-const vec2 points[3] = vec2[](vec2(-0.75, -0.75), vec2(0.75, -0.75), vec2(-0.75, 0.75));
+layout(set=2, binding=0, std140) uniform Geometry { vec4 points[3]; vec4 tint; } geometry;
 
 void main() {
     SetMeshOutputsEXT(3, 1);
     uint lane = gl_LocalInvocationIndex;
     if (lane < 3u)
-        gl_MeshVerticesEXT[lane].gl_Position = vec4(points[lane], 0.0, 1.0);
+        gl_MeshVerticesEXT[lane].gl_Position = vec4(geometry.points[lane].xy, 0.0, 1.0);
     if (lane == 0u)
         gl_PrimitiveTriangleIndicesEXT[0] = uvec3(0, 1, 2);
 }

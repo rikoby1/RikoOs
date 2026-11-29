@@ -1,11 +1,13 @@
 //! Win64 vtable subset for the synthetic DirectStorage fixture.
-use std::{cell::Cell, hint::black_box, ptr};
+use std::{cell::{Cell, RefCell}, hint::black_box, ptr};
 
 use super::HostDispatch;
 
 const REQUEST_SIZE: usize = 0x48;
 const E_PENDING: u32 = 0x8000_000a;
 const E_INVALIDARG: u32 = 0x8007_0057;
+const E_OUTOFMEMORY: u32 = 0x8007_000e;
+const MAX_STATUS_ENTRIES: u32 = 65_536;
 const OPEN_FILE: u32 = 0x100;
 const CLOSE_FILE: u32 = 0x101;
 const DUPLICATE_ASSET_CALL: u32 = 0x102;
@@ -26,6 +28,7 @@ const STATUS_X: [u8; 16] = [
 ];
 const UNKNOWN: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
 const E_NOINTERFACE: u32 = 0x8000_4002;
+const E_QUEUE_FULL: u32 = 0x8007_00aa; // HRESULT_FROM_WIN32(ERROR_BUSY) in this serial backend.
 const E_FAIL: u32 = 0x8000_4005;
 
 // The fixture owns the allocation. The last reference closes its host handle.
@@ -83,7 +86,7 @@ extern "win64" fn close_file(file: &File) {
     if let Some(scope) = FIXTURE_FACTORY.with(Cell::get) {
         let factory = unsafe { &*(scope.factory as *const Factory<'_>) };
         if ptr::eq(factory.file, file)
-            && (factory.queue.pending_files.get() != 0 || factory.queue.marked.get())
+            && (factory.queue.pending_files.get() != 0 || factory.queue.marked.get().is_some())
         {
             submit(factory.queue);
         }
@@ -126,7 +129,7 @@ struct QueueDesc {
 #[repr(C)]
 struct Status {
     vtable: &'static StatusMethods,
-    result: Cell<u32>,
+    results: RefCell<Vec<u32>>,
     references: Cell<u32>,
 }
 
@@ -140,15 +143,15 @@ struct StatusMethods {
 }
 
 extern "win64" fn status_result(status: &Status, index: u32) -> u32 {
-    if index == 0 && status.references.get() != 0 {
-        status.result.get()
-    } else {
-        E_INVALIDARG
+    if status.references.get() == 0 {
+        return E_INVALIDARG;
     }
+    status.results.borrow().get(index as usize).copied().unwrap_or(E_INVALIDARG)
 }
 
 extern "win64" fn is_complete(status: &Status, index: u32) -> bool {
-    index == 0 && status.references.get() != 0 && status_result(status, index) != E_PENDING
+    status.references.get() != 0
+        && status.results.borrow().get(index as usize).is_some_and(|&result| result != E_PENDING)
 }
 
 fn retain(references: &Cell<u32>) -> u32 {
@@ -197,9 +200,11 @@ struct Queue<'a> {
     dispatch: HostDispatch,
     status: &'a Status,
     first_error: Cell<u32>,
+    next_error: Cell<u32>,
+    capacity: Cell<u32>,
     file: &'a File,
     pending_files: Cell<u32>,
-    marked: Cell<bool>,
+    marked: Cell<Option<u32>>,
     staging_bytes: Cell<u32>,
     references: Cell<u32>,
 }
@@ -213,18 +218,25 @@ struct QueueMethods {
     enqueue_status: extern "win64" fn(&Queue<'_>, &Status, u32),
     fence: usize,
     submit: extern "win64" fn(&Queue<'_>),
+    cancel: extern "win64" fn(&Queue<'_>, u64, u64),
 }
 
 impl Queue<'_> {
     fn record_error(&self, result: u32) {
-        if result != 0 && self.first_error.get() == 0 {
-            self.first_error.set(result);
+        let target = if self.marked.get().is_some() { &self.next_error } else { &self.first_error };
+        if result != 0 && target.get() == 0 {
+            target.set(result);
         }
     }
 }
 
 extern "win64" fn enqueue_request(queue: &Queue<'_>, request: &[u8; REQUEST_SIZE]) {
     if queue.references.get() == 0 {
+        return;
+    }
+    // Leave room for the single marker. Each accepted read consumes one slot.
+    if queue.pending_files.get() >= queue.capacity.get() - 1 {
+        queue.record_error(E_QUEUE_FULL);
         return;
     }
     let stored = u32::from_le_bytes(request[0x30..0x34].try_into().unwrap());
@@ -266,29 +278,55 @@ extern "win64" fn enqueue_status(queue: &Queue<'_>, status: &Status, index: u32)
         return;
     }
     if !ptr::eq(queue.status, status)
-        || index != 0
-        || queue.marked.get()
+        || index as usize >= status.results.borrow().len()
+        || queue.marked.get().is_some()
         || status_add_ref(status) == 0
     {
         queue.record_error(E_INVALIDARG);
         return;
     }
-    queue.marked.set(true);
-    status.result.set(E_PENDING);
-    queue.record_error((queue.dispatch)(0x20, index.into(), 0, 0, 0, 0, 0));
+    let result = (queue.dispatch)(0x20, index.into(), 0, 0, 0, 0, 0);
+    if result != 0 {
+        status.results.borrow_mut()[index as usize] = result;
+        status_release(status);
+        return;
+    }
+    queue.marked.set(Some(index));
+    status.results.borrow_mut()[index as usize] = E_PENDING;
 }
 
 extern "win64" fn submit(queue: &Queue<'_>) {
-    if queue.references.get() == 0 {
+    if queue.references.get() == 0 || (queue.pending_files.get() == 0 && !queue.marked.get().is_some()) {
         return;
     }
-    queue.record_error((queue.dispatch)(0x30, 0, 0, 0, 0, 0, 0));
+    let result = (queue.dispatch)(0x30, 0, 0, 0, 0, 0, 0);
+    if queue.first_error.get() == 0 {
+        queue.first_error.set(result);
+    }
     for _ in 0..queue.pending_files.replace(0) {
         (queue.file.vtable.release)(queue.file);
     }
-    if queue.marked.replace(false) {
-        queue.status.result.set(queue.first_error.replace(0));
+    if let Some(index) = queue.marked.take() {
+        queue.status.results.borrow_mut()[index as usize] =
+            queue.first_error.replace(queue.next_error.replace(0));
         status_release(queue.status);
+    }
+}
+
+extern "win64" fn cancel(queue: &Queue<'_>, mask: u64, value: u64) {
+    let pending = queue.pending_files.get();
+    if queue.references.get() == 0 || pending == 0 {
+        return;
+    }
+    let mut canceled = 0u32;
+    let result = (queue.dispatch)(0x38, mask, value, ptr::from_mut(&mut canceled) as u64, 0, 0, 0);
+    if result != 0 || canceled > pending {
+        queue.record_error(if result != 0 { result } else { E_FAIL });
+        return;
+    }
+    queue.pending_files.set(pending - canceled);
+    for _ in 0..canceled {
+        (queue.file.vtable.release)(queue.file);
     }
 }
 
@@ -303,12 +341,14 @@ extern "win64" fn queue_add_ref(queue: &Queue<'_>) -> u32 {
 }
 
 extern "win64" fn queue_release(queue: &Queue<'_>) -> u32 {
-    if queue.references.get() == 1 && (queue.pending_files.get() != 0 || queue.marked.get()) {
+    if queue.references.get() == 1 && (queue.pending_files.get() != 0 || queue.marked.get().is_some()) {
         submit(queue);
     }
     let count = drop_reference(&queue.references);
     if count == 0 {
         queue.first_error.set(0);
+        queue.next_error.set(0);
+        queue.capacity.set(0);
     }
     count
 }
@@ -321,6 +361,7 @@ static QUEUE: QueueMethods = QueueMethods {
     enqueue_status,
     fence: 0,
     submit,
+    cancel,
 };
 
 #[derive(Clone, Copy)]
@@ -536,12 +577,18 @@ extern "win64" fn create_status<'a>(
     if !correct_object_iid(factory, iid, STATUS_X) {
         return E_NOINTERFACE;
     }
-    if capacity != 1 || factory.queue.status.references.get() != 0 {
+    if !(1..=MAX_STATUS_ENTRIES).contains(&capacity) || factory.queue.status.references.get() != 0 {
         return E_INVALIDARG;
     }
-    factory.queue.status.references.set(1);
-    factory.queue.status.result.set(0);
-    *out = Some(factory.queue.status);
+    let status = factory.queue.status;
+    let mut results = status.results.borrow_mut();
+    results.clear();
+    if results.try_reserve_exact(capacity as usize).is_err() {
+        return E_OUTOFMEMORY;
+    }
+    results.resize(capacity as usize, E_PENDING);
+    status.references.set(1);
+    *out = Some(status);
     0
 }
 
@@ -564,6 +611,7 @@ extern "win64" fn create_queue<'a>(
     {
         return E_INVALIDARG;
     }
+    factory.queue.capacity.set(desc.capacity.into());
     factory.queue.references.set(1);
     *out = Some(factory.queue);
     0
@@ -601,7 +649,7 @@ fn with_factory<T>(
 ) -> T {
     let status = Status {
         vtable: black_box(&STATUS),
-        result: Cell::new(0),
+        results: RefCell::new(Vec::new()),
         references: Cell::new(0),
     };
     let file = File {
@@ -615,9 +663,11 @@ fn with_factory<T>(
         dispatch,
         status: &status,
         first_error: Cell::new(0),
+        next_error: Cell::new(0),
+        capacity: Cell::new(0),
         file: &file,
         pending_files: Cell::new(0),
-        marked: Cell::new(false),
+        marked: Cell::new(None),
         staging_bytes: Cell::new(32 * MIB),
         references: Cell::new(0),
     };
@@ -660,13 +710,13 @@ pub fn with_mapped_factory<T>(
     })
 }
 
-pub extern "win64" fn round_trip(dispatch: HostDispatch, request: &[u8; REQUEST_SIZE]) -> u32 {
+pub fn round_trip(dispatch: HostDispatch, request: &[u8; REQUEST_SIZE], cancel_decoy: bool) -> u32 {
     with_factory(dispatch, ASSET_PATH.as_ptr(), false, |factory| {
-        submit_fixture(factory, request)
+        submit_fixture(factory, request, cancel_decoy)
     })
 }
 
-fn submit_fixture(factory: &Factory<'_>, request: &[u8; REQUEST_SIZE]) -> u32 {
+fn submit_fixture(factory: &Factory<'_>, request: &[u8; REQUEST_SIZE], cancel_decoy: bool) -> u32 {
     let null = ptr::null();
     let desc = QueueDesc {
         source_type: 0,
@@ -704,6 +754,16 @@ fn submit_fixture(factory: &Factory<'_>, request: &[u8; REQUEST_SIZE]) -> u32 {
         record[FILE_OFFSET..FILE_OFFSET + 8]
             .copy_from_slice(&(ptr::from_ref(file) as u64).to_le_bytes());
     }
+    if cancel_decoy {
+        let mut decoy = record;
+        decoy[0x28..0x30].copy_from_slice(&(1u64 << 40).to_le_bytes());
+        decoy[0x38..0x40].copy_from_slice(&0xa5u64.to_le_bytes());
+        (queue.vtable.enqueue_request)(queue, &decoy);
+        (queue.vtable.cancel)(queue, 0xf0, 0xa0);
+        if queue.pending_files.get() != 0 || file.references.get() != 1 {
+            return E_FAIL;
+        }
+    }
     (queue.vtable.enqueue_request)(queue, &record);
     let refs = (file.vtable.release)(file);
     (queue.vtable.enqueue_status)(queue, status, 0);
@@ -728,7 +788,94 @@ const _: () = {
     assert!(std::mem::offset_of!(QueueMethods, enqueue_request) == 0x18);
     assert!(std::mem::offset_of!(QueueMethods, enqueue_status) == 0x20);
     assert!(std::mem::offset_of!(QueueMethods, submit) == 0x30);
+    assert!(std::mem::offset_of!(QueueMethods, cancel) == 0x38);
     assert!(std::mem::offset_of!(FactoryMethods, create_status) == 0x28);
     assert!(std::mem::offset_of!(FactoryMethods, create_queue) == 0x50);
     assert!(std::mem::offset_of!(StatusMethods, result) == 0x20);
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Backend {
+        calls: Vec<u32>,
+        reject_marker: bool,
+    }
+
+    thread_local! {
+        static BACKEND: std::cell::RefCell<Backend> = Default::default();
+    }
+
+    extern "C" fn dispatch(event: u32, _a: u64, _b: u64, _c: u64, _d: u64, _e: u64, _f: u64) -> u32 {
+        BACKEND.with(|backend| {
+            let mut backend = backend.borrow_mut();
+            backend.calls.push(event);
+            if event == 0x20 && std::mem::take(&mut backend.reject_marker) {
+                E_FAIL
+            } else {
+                0
+            }
+        })
+    }
+
+    #[test]
+    fn bounded_queue_retries_rejected_marker_without_leaking_references() {
+        BACKEND.with(|backend| {
+            *backend.borrow_mut() = Backend { reject_marker: true, ..Backend::default() };
+        });
+        with_factory(dispatch, ASSET_PATH.as_ptr(), false, |factory| {
+            let queue = factory.queue;
+            let status = queue.status;
+            let file = queue.file;
+            let descriptor = QueueDesc {
+                source_type: 0,
+                capacity: 2,
+                priority: 0,
+                name: ptr::null(),
+                extra: 1,
+            };
+            let mut output = None;
+            assert_eq!(create_queue(factory, &descriptor, ptr::null(), &mut output), 0);
+            assert!(output.is_some());
+            file.handle.set(4);
+            file.references.set(1);
+            let mut status_ref = None;
+            assert_eq!(create_status(factory, 2, ptr::null(), ptr::null(), &mut status_ref), 0);
+            assert!(status_ref.is_some());
+            assert!(!is_complete(status, 0));
+            assert_eq!(status_result(status, 2), E_INVALIDARG);
+            let mut request = [0; REQUEST_SIZE];
+            request[FILE_OFFSET..FILE_OFFSET + 8].copy_from_slice(&(ptr::from_ref(file) as u64).to_le_bytes());
+
+            enqueue_request(queue, &request);
+            enqueue_request(queue, &request); // Capacity reserves the marker's slot.
+            assert_eq!(file.references.get(), 2);
+            enqueue_status(queue, status, 0); // Host rejects this marker.
+            assert_eq!(status_result(status, 0), E_FAIL);
+            assert_eq!(status.references.get(), 1);
+
+            enqueue_status(queue, status, 1);
+            assert_eq!(status_result(status, 1), E_PENDING);
+            submit(queue);
+            assert_eq!(status_result(status, 1), E_QUEUE_FULL);
+            assert_eq!(status_result(status, 0), E_FAIL);
+            assert_eq!((file.references.get(), status.references.get()), (1, 1));
+
+            enqueue_status(queue, status, 0);
+            enqueue_request(queue, &request);
+            enqueue_request(queue, &request); // Error after this marker belongs to the next one.
+            submit(queue);
+            assert_eq!(status_result(status, 0), 0);
+            enqueue_status(queue, status, 0);
+            submit(queue);
+            assert_eq!(status_result(status, 0), E_QUEUE_FULL);
+            submit(queue); // A drained queue never invokes the host.
+        });
+
+        BACKEND.with(|backend| {
+            assert_eq!(backend.borrow().calls, [0x18, 0x20, 0x20, 0x30, 0x20, 0x18, 0x30, 0x20, 0x30, CLOSE_FILE]);
+        });
+    }
+}

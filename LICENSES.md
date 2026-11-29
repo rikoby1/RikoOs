@@ -18,3 +18,7 @@ The source review found no vendored dependency trees or third-party binary paylo
 The local XCL revision `b49be183` (GPL-2.0-only) served as an ABI reference for the argument shapes of default CPU allocation and logical physical-page XMem calls. The RikoOS implementation uses its own bounded allocator and contains no XCL implementation code.
 
 The local VIctory-NVIDIA revision `d12eb1b` (GPL-3.0-or-later) served as a technical reference for provider resolution and Windows loader ordering. RikoOS distributes its original implementation.
+
+The published VIctory-NVIDIA v2026.11.29.01 notes informed comparisons of pipeline and descriptor lifetime. The victory-linux-nvidia v0.1.3 prerelease (`d909837`, GPL-3.0-or-later) and public README informed comparisons of Wave64 synchronization, scratch reuse and descriptor retirement. RikoOS uses its own Vulkan implementation and synthetic fixtures. [VIctory-NVIDIA release](https://github.com/trustno1-coder/VIctory-NVIDIA/releases/tag/v2026.11.29.01) | [victory-linux-nvidia prerelease](https://github.com/dfmbrollins/victory-linux-nvidia/releases/tag/v0.1.3)
+
+The Win64 integer conversion implementation follows Microsoft's documented CRT contract. Its synthetic fixture compares the prototype with a separately installed Windows UCRT. [Microsoft CRT numeric conversion](https://learn.microsoft.com/en-us/cpp/c-runtime-library/string-to-numeric-value-functions)

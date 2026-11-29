@@ -14,7 +14,14 @@ BITWISE_SOP2 = {
     0x90000000: "{lhs} >> ({rhs} & 31u)",  # S_LSHR_B32
     0x91000000: "uint(int({lhs}) >> ({rhs} & 31u))",  # S_ASHR_I32
 }
-SCALAR_SOP2 = {*BITWISE_SOP2, 0x80000000, 0x80800000, 0x82000000, 0x82800000, 0x85000000, 0x92000000, 0x93800000, 0x94000000}
+# SCC is set when the first operand wins a strict comparison. A tie clears it.
+MINMAX_SOP2 = {
+    0x83000000: ("<", True),   # S_MIN_I32
+    0x83800000: ("<", False),  # S_MIN_U32
+    0x84000000: (">", True),   # S_MAX_I32
+    0x84800000: (">", False),  # S_MAX_U32
+}
+SCALAR_SOP2 = {*BITWISE_SOP2, *MINMAX_SOP2, 0x80000000, 0x80800000, 0x81000000, 0x81800000, 0x82000000, 0x82800000, 0x85000000, 0x92000000, 0x93000000, 0x93800000, 0x94000000}
 
 COMPARE_SOPC = ("==", "!=", ">", ">=", "<", "<=")
 
@@ -160,6 +167,10 @@ def lower(code, *, output="s0", input_sgprs=()):
             lhs, rhs = word & 255, (word >> 8) & 255
             lhs_text = source(lhs)
             rhs_text = lhs_text if lhs == rhs == 255 else source(rhs)
+            if scalar_op == 0x93000000:  # S_MUL_I32 keeps the low word and preserves SCC.
+                statements.append(f"{declaration}s{destination} = {lhs_text} * {rhs_text};")
+                initialized.add(destination)
+                continue
             if scalar_op == 0x92000000:  # S_BFM_B32 preserves SCC.
                 mask = f"((1u << ({lhs_text} & 31u)) - 1u) << ({rhs_text} & 31u)"
                 statements.append(f"{declaration}s{destination} = {mask};")
@@ -179,6 +190,14 @@ def lower(code, *, output="s0", input_sgprs=()):
                 temporary = f"diff{index}"
                 statements.append(f"uint {temporary} = {lhs_text} - {rhs_text};")
                 condition = f"{lhs_text} < {rhs_text}"
+            elif scalar_op in (0x81000000, 0x81800000):  # S_ADD_I32 / S_SUB_I32
+                # Unsigned GLSL arithmetic preserves the wrapped RDNA result.
+                subtract = scalar_op == 0x81800000
+                operator = "-" if subtract else "+"
+                temporary = f"signed_result{index}"
+                statements.append(f"uint {temporary} = {lhs_text} {operator} {rhs_text};")
+                other_delta = f"({lhs_text} ^ {rhs_text})" if subtract else f"({rhs_text} ^ {temporary})"
+                condition = f"((({lhs_text} ^ {temporary}) & {other_delta}) & 0x80000000u) != 0u"
             elif scalar_op in (0x82000000, 0x82800000):  # S_ADDC_U32 / S_SUBB_U32
                 if not carry_written:
                     raise UnsupportedInstruction(f"Uninitialized SCC at dword {index}")
@@ -192,6 +211,12 @@ def lower(code, *, output="s0", input_sgprs=()):
                     statements.append(f"uint {intermediate} = {lhs_text} - {rhs_text};")
                     statements.append(f"uint {temporary} = {intermediate} - scc;")
                     condition = f"{lhs_text} < {rhs_text} || {intermediate} < scc"
+            elif scalar_op in MINMAX_SOP2:
+                comparison, signed = MINMAX_SOP2[scalar_op]
+                lhs_cmp, rhs_cmp = (f"int({lhs_text})", f"int({rhs_text})") if signed else (lhs_text, rhs_text)
+                condition = f"{lhs_cmp} {comparison} {rhs_cmp}"
+                temporary = f"choice{index}"
+                statements.append(f"uint {temporary} = ({condition}) ? {lhs_text} : {rhs_text};")
             elif scalar_op in BITWISE_SOP2:
                 temporary = f"bits{index}"
                 result = BITWISE_SOP2[scalar_op].format(lhs=lhs_text, rhs=rhs_text)

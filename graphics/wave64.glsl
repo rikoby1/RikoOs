@@ -5,6 +5,15 @@ shared uint wave64_values[64];
 shared uint wave64_predicates[64];
 shared uint wave64_ballot_words[2];
 
+// Every invocation reaches both barriers. No host subgroup-width assumption.
+uint wave64_readlane(uint value, uint source_lane) {
+    wave64_values[gl_LocalInvocationIndex] = value;
+    barrier();
+    uint result = wave64_values[source_lane];
+    barrier();
+    return result;
+}
+
 // A 64-invocation compute workgroup represents one guest wave. Every
 // invocation must reach this function uniformly, including inactive lanes.
 uvec4 wave64_exchange(uint value, bool executing, bool predicate, uint source_lane) {

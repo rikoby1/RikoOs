@@ -218,6 +218,29 @@ extern "win64" fn copysignf(value: f32, sign: f32) -> f32 {
     value.copysign(sign)
 }
 
+// The Win64 ABI has a scalar XMM argument followed by an integer-class
+// output pointer in RDX. Use the host C ABI for the library implementation.
+macro_rules! decompose {
+    ($guest:ident, $host:ident, $float:ty, $output:ty, $symbol:literal) => {
+        unsafe extern "win64" fn $guest(value: $float, out: *mut $output) -> $float {
+            #[cfg_attr(target_os = "linux", link(name = "m"))]
+            extern "C" {
+                #[link_name = $symbol]
+                fn $host(value: $float, out: *mut $output) -> $float;
+            }
+            unsafe { $host(value, out) }
+        }
+    };
+}
+
+decompose!(modf, host_modf, f64, f64, "modf");
+decompose!(modff, host_modff, f32, f32, "modff");
+decompose!(frexp, host_frexp, f64, i32, "frexp");
+
+extern "win64" fn isnan(value: f64) -> i32 {
+    i32::from(value.is_nan())
+}
+
 pub fn address(id: u32) -> usize {
     match id {
         41 => floor as extern "win64" fn(f64) -> f64 as usize,
@@ -258,6 +281,10 @@ pub fn address(id: u32) -> usize {
         149 => fmodf as extern "win64" fn(f32, f32) -> f32 as usize,
         150 => remainderf as extern "win64" fn(f32, f32) -> f32 as usize,
         151 => erff as extern "win64" fn(f32) -> f32 as usize,
+        183 => modf as *const () as usize,
+        184 => modff as *const () as usize,
+        185 => frexp as *const () as usize,
+        186 => isnan as *const () as usize,
         _ => 0,
     }
 }

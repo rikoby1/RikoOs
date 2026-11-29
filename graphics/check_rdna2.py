@@ -12,7 +12,7 @@ from .rdna2_scalar import probe_fragment
 from .shader_container import extract_native_stages
 
 
-def compile_probe(folder, addend, texture_element=1, *, reverse_branch=False):
+def compile_probe(folder, addend, texture_element=1, *, reverse_branch=False, wrong_signedness=False):
     # The host supplies s2=2. Signed extraction of bit 31 produces -1.
     # Both extractions contribute to the value sampled by the fragment shader.
     words = (
@@ -27,6 +27,12 @@ def compile_probe(folder, addend, texture_element=1, *, reverse_branch=False):
         0x92068082, 0x87000600,  # Mask s0 to the low two bits.
         # The default host SGPR has bit 1 set. Branch over the alternate output.
         0xbf0d8102, 0xbf840001 if reverse_branch else 0xbf850001, 0xbe800380,
+        # Keep the pixel pattern only if all MIN/MAX choices and their SCC
+        # are correct, including the strict comparison on equal inputs.
+        0x838881c1 if wrong_signedness else 0x830881c1, 0x85098083, 0xbf06c108, 0x85098009,
+        0x838882c1, 0x85090980, 0xbf068208, 0x85098009,
+        0x8408c182, 0x85098009, 0xbf068208, 0x85098009,
+        0x84888282, 0x85090980, 0xbf068208, 0x85098009, 0x87000900,
         0x7e020200, 0x34000281, 0x36000083, 0xbf810000,
     )
     isa = struct.pack(f"<{len(words)}I", *words)
@@ -51,8 +57,8 @@ def main():
             raise RuntimeError(correct.stdout + correct.stderr)
         if "validation_errors\t0" not in correct.stdout.splitlines():
             raise RuntimeError("Missing clean Vulkan validation result")
-        def verify_difference(addend, texture_element, *, reverse_branch=False):
-            compile_probe(folder, addend, texture_element, reverse_branch=reverse_branch)
+        def verify_difference(addend, texture_element, **options):
+            compile_probe(folder, addend, texture_element, **options)
             run = subprocess.run([binary, folder, "on", fields[0][1]],
                                  text=True, capture_output=True, timeout=60)
             raster = next((line.split("\t") for line in run.stdout.splitlines() if line.startswith("raster\t")), [])
@@ -63,6 +69,7 @@ def main():
         changed_input = verify_difference(2, 1)
         changed_descriptor = verify_difference(1, 0)
         changed_branch = verify_difference(1, 1, reverse_branch=True)
+        changed_signedness = verify_difference(1, 1, wrong_signedness=True)
         if changed_descriptor["different_pixels"] != 3456:
             raise RuntimeError(f"Wrong descriptor affected unexpected pixels: {changed_descriptor}")
         print(json.dumps({
@@ -74,6 +81,7 @@ def main():
             "changed_input": changed_input,
             "changed_descriptor": changed_descriptor,
             "changed_branch": changed_branch,
+            "changed_signedness": changed_signedness,
         }, ensure_ascii=True))
 
 

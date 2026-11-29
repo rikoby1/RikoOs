@@ -421,6 +421,79 @@ def make_processor_fixture(imports):
     return _make_extended_fixture(imports, b"", entry)
 
 
+def make_integer_conversion_fixture(imports, cases):
+    def entry(emit, relative, call):
+        emit("48 83 ec 28")
+        for index, (name, _, base, width) in enumerate(cases):
+            output = 0x2200 + index * 24
+            call("_errno")
+            emit("c7 00 2a 00 00 00")
+            relative("48 8d 0d", 0x3000 + index * 32)
+            if base is not None:
+                relative("48 8d 15", output + 8)
+                emit("41 b8 " + struct.pack("<i", base).hex(" "))
+            call(name)
+            if width == "i32":
+                emit("48 98")
+            if width == "u32":
+                emit("89 c0")
+            relative("48 89 05", output)
+            call("_errno")
+            emit("8b 00")
+            relative("89 05", output + 16)
+        emit("31 c0 48 83 c4 28 c3")
+
+    payload = b"".join((raw + b"\0").ljust(32, b"\0") for _, raw, _, _ in cases)
+    return _make_extended_fixture(imports, payload, entry, text_size=0x600)
+
+
+def make_decompose_math_fixture(imports):
+    def entry(emit, relative, call):
+        emit("48 83 ec 28")
+        for name, bits, operand, out, result in (
+            ("modf", 64, 0x2300, 0x2360, 0x2368),
+            ("modff", 32, 0x2308, 0x2370, 0x2374),
+            ("modf", 64, 0x2310, 0x2378, 0x2380),
+            ("frexp", 64, 0x2318, 0x2388, 0x2390),
+            ("frexp", 64, 0x2328, 0x2398, 0x23a0),
+        ):
+            prefix = "f2" if bits == 64 else "f3"
+            relative(prefix + " 0f 10 05", operand)
+            relative("48 8d 15", out)
+            call(name)
+            relative(prefix + " 0f 11 05", result)
+        for operand, result in ((0x2320, 0x23a8), (0x2310, 0x23ac)):
+            relative("f2 0f 10 05", operand)
+            call("_isnan")
+            relative("89 05", result)
+        emit("31 c0 48 83 c4 28 c3")
+
+    return _make_extended_fixture(imports, b"", entry)
+
+
+def make_narrow_string_fixture(imports):
+    def entry(emit, relative, call):
+        emit("48 83 ec 28")
+        for index, (name, left, right, count) in enumerate((
+            ("strcspn", 0x2300, 0x2308, 0),
+            ("strpbrk", 0x2300, 0x2308, 0),
+            ("strpbrk", 0x2300, 0x230a, 0),
+            ("strcpy", 0x2320, 0x2300, 0),
+            ("strcat", 0x2320, 0x2310, 0),
+            ("strncpy", 0x2330, 0x2300, 6),
+            ("strncpy", 0x2338, 0x2300, 2),
+            ("strncat", 0x2320, 0x2300, 1),
+        )):
+            relative("48 8d 0d", left)
+            relative("48 8d 15", right)
+            emit("41 b8 " + struct.pack("<I", count).hex(" "))
+            call(name)
+            relative("48 89 05", 0x2380 + index * 8)
+        emit("31 c0 48 83 c4 28 c3")
+
+    return _make_extended_fixture(imports, b"", entry)
+
+
 def make_string_fixture(imports):
     def entry(emit, relative, call):
         emit("48 83 ec 28")
@@ -689,6 +762,45 @@ def make_exception_startup_fixture(imports):
     return bytes(data)
 
 
+def make_fls_fixture(imports):
+    def entry(emit, relative, call):
+        emit("48 83 ec 28")
+        relative("48 8d 0d", 0x2300)  # Non-executable destructor must be rejected.
+        call("FlsAlloc")
+        relative("89 05", 0x2300)
+        relative("48 8d 0d", 0x1200)
+        call("FlsAlloc")
+        relative("89 05", 0x2304)
+        emit("89 c1")
+        call("FlsGetValue")
+        relative("48 89 05", 0x2310)
+        relative("8b 0d", 0x2304)
+        emit("ba 34 12 00 00")
+        call("FlsSetValue")
+        relative("89 05", 0x2318)
+        relative("8b 0d", 0x2304)
+        call("FlsGetValue")
+        relative("48 89 05", 0x2320)
+        relative("8b 0d", 0x2304)
+        call("FlsFree")
+        relative("89 05", 0x2328)
+        relative("8b 0d", 0x2304)
+        call("FlsFree")
+        relative("89 05", 0x232c)
+        relative("48 8d 0d", 0x1200)
+        call("FlsAlloc")
+        relative("89 05", 0x2330)
+        emit("89 c1 ba 78 56 00 00")
+        call("FlsSetValue")  # Destructor runs at process-scope cleanup.
+        relative("89 05", 0x2334)
+        emit("31 c0 48 83 c4 28 c3")
+    data = bytearray(_make_extended_fixture(imports, b"", entry, text_size=0x400))
+    handler = (bytes.fromhex("48 01 0d") + struct.pack("<i", 0x2340 - 0x1207)
+               + bytes.fromhex("ff 05") + struct.pack("<i", 0x2348 - 0x120d) + b"\xc3")
+    data[0x400:0x400 + len(handler)] = handler
+    return bytes(data)
+
+
 def make_process_exit_fixture(imports):
     def entry(emit, relative, call):
         emit("48 83 ec 28 b9 25 00 00 00")
@@ -728,13 +840,21 @@ def make_module_unwind_fixture(imports):
     return _make_extended_fixture(imports, b"", entry)
 
 
-def make_virtual_unwind_fixture(unwind):
+def make_virtual_unwind_fixture(unwind, capture=None):
     def entry(emit, relative, call):
+        if capture:
+            emit("48 83 ec 28")
+            relative("e8", 0x1140)
+            emit("48 83 c4 28 c3")
+            emit("cc " * (0x1140 - 0x1040 - 14))
         emit("48 83 ec 48 b9 61 1e 00 00")
         call("SetLastError")
+        if capture:
+            relative("48 8d 0d", 0x2500)
+            call(capture[1])
         emit("b9 01 00 00 00")
         relative("48 8d 15", 0)
-        relative("4c 8d 05", 0x1145)
+        relative("4c 8b 05" if capture else "4c 8d 05", 0x2500 + 248 if capture else 0x1145)
         relative("4c 8d 0d", 0x3000)
         for offset, output in ((0x20, 0x2500), (0x28, 0x2300), (0x30, 0x2308)):
             relative("48 8d 05", output)
@@ -748,15 +868,21 @@ def make_virtual_unwind_fixture(unwind):
 
     error_api = "api-ms-win-core-errorhandling-l1-1-0.dll"
     errors = ((error_api, "GetLastError"), (error_api, "SetLastError"))
-    data = bytearray(_make_extended_fixture((unwind, *errors), bytes(40), entry))
+    imports = (unwind, *errors, capture) if capture else (unwind, *errors)
+    data = bytearray(_make_extended_fixture(imports, bytes(40), entry, text_size=0x400 if capture else 0x200))
     struct.pack_into("<II", data, 0x98 + 112 + 3 * 8, 0x3000, 12)
     pos = len(data) - 0x200
-    code = bytes.fromhex("48 83 ec 28 90 90 90 48 83 c4 28 c3")
-    data[0x340:0x340 + len(code)] = code
-    data[0x380:0x386] = bytes.fromhex("b8 01 00 00 00 c3")
-    struct.pack_into("<III", data, pos, 0x1140, 0x1140 + len(code), 0x3010)
-    data[pos + 0x10:pos + 0x18] = bytes((0x19, 4, 1, 0, 4, 0x42, 0, 0))
-    struct.pack_into("<II", data, pos + 0x18, 0x1180, 0x52494b4f)
+    if capture:
+        handler, end, allocation = 0x1300, 0x1240, 0x82
+    else:
+        code = bytes.fromhex("48 83 ec 28 90 90 90 48 83 c4 28 c3")
+        data[0x340:0x340 + len(code)] = code
+        handler, end, allocation = 0x1180, 0x1140 + len(code), 0x42
+    at = 0x200 + handler - 0x1000
+    data[at:at + 6] = bytes.fromhex("b8 01 00 00 00 c3")
+    struct.pack_into("<III", data, pos, 0x1140, end, 0x3010)
+    data[pos + 0x10:pos + 0x18] = bytes((0x19, 4, 1, 0, 4, allocation, 0, 0))
+    struct.pack_into("<II", data, pos + 0x18, handler, 0x52494b4f)
     return bytes(data)
 
 

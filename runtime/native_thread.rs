@@ -8,6 +8,7 @@ use std::{
 use super::native_win32::set_last_error;
 
 const TLS_SLOTS: usize = 64;
+const FLS_SLOTS: usize = 128;
 const TLS_OUT_OF_INDEXES: u32 = u32::MAX;
 const PROCESS_HEAP: usize = 1;
 const MAX_HEAP_BYTES: usize = 16 * 1024 * 1024;
@@ -30,8 +31,17 @@ enum HeapOwner {
 
 type HeapIndex = BTreeMap<usize, (Layout, HeapOwner)>;
 
+#[derive(Clone, Copy)]
+struct FiberSlot {
+    callback: usize,
+    value: usize,
+    releasing: bool,
+}
+
 struct GuestThread {
     tls: [Option<usize>; TLS_SLOTS],
+    fls: [Option<FiberSlot>; FLS_SLOTS],
+    draining_fls: bool,
     heap: HeapIndex,
     heap_bytes: usize,
 }
@@ -57,6 +67,8 @@ impl Drop for Restore {
 pub fn scope<T>(run: impl FnOnce() -> T) -> T {
     let state = GuestThread {
         tls: [None; TLS_SLOTS],
+        fls: [None; FLS_SLOTS],
+        draining_fls: false,
         heap: HeapIndex::new(),
         heap_bytes: 0,
     };
@@ -119,6 +131,86 @@ extern "win64" fn tls_set(index: u32, value: usize) -> i32 {
 
 extern "win64" fn tls_free(index: u32) -> i32 {
     update_tls(index, None)
+}
+
+extern "win64" fn fls_alloc(callback: usize) -> u32 {
+    if callback != 0 && !super::native_crt::owned_callback(callback) {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return TLS_OUT_OF_INDEXES;
+    }
+    with_state(TLS_OUT_OF_INDEXES, |state| {
+        if state.draining_fls {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return TLS_OUT_OF_INDEXES;
+        }
+        let Some(index) = state.fls.iter().position(Option::is_none) else {
+            set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return TLS_OUT_OF_INDEXES;
+        };
+        state.fls[index] = Some(FiberSlot { callback, value: 0, releasing: false });
+        index as u32
+    })
+}
+
+impl GuestThread {
+    fn fiber_slot(&mut self, index: u32) -> Option<&mut FiberSlot> {
+        self.fls.get_mut(index as usize)?.as_mut().filter(|slot| !slot.releasing)
+    }
+}
+
+extern "win64" fn fls_get(index: u32) -> usize {
+    with_state(0, |state| match state.fiber_slot(index) {
+        Some(slot) => {
+            set_last_error(0);
+            slot.value
+        }
+        None => {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            0
+        }
+    })
+}
+
+extern "win64" fn fls_set(index: u32, value: usize) -> i32 {
+    with_state(0, |state| match state.fiber_slot(index) {
+        Some(slot) => {
+            slot.value = value;
+            1
+        }
+        None => {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            0
+        }
+    })
+}
+
+fn release_fls(index: u32, report_missing: bool) -> i32 {
+    let Some(slot) = with_state(None, |state| {
+        let slot = state.fiber_slot(index)?;
+        slot.releasing = true;
+        Some(*slot)
+    }) else {
+        if report_missing { set_last_error(ERROR_INVALID_PARAMETER); }
+        return 0;
+    };
+    // Do not hold a borrow while calling the guest. It can use other live slots.
+    if slot.callback != 0 && slot.value != 0 {
+        let callback: unsafe extern "win64" fn(usize) = unsafe { std::mem::transmute(slot.callback) };
+        unsafe { callback(slot.value) };
+    }
+    with_state((), |state| state.fls[index as usize] = None);
+    1
+}
+
+extern "win64" fn fls_free(index: u32) -> i32 {
+    release_fls(index, true)
+}
+
+pub fn drain_fls() {
+    with_state((), |state| state.draining_fls = true);
+    for index in 0..FLS_SLOTS as u32 {
+        release_fls(index, false);
+    }
 }
 
 extern "win64" fn get_process_heap() -> usize {
@@ -258,6 +350,10 @@ pub fn address(id: u32) -> usize {
         16 => get_process_heap as extern "win64" fn() -> usize as usize,
         17 => heap_alloc as extern "win64" fn(usize, u32, usize) -> usize as usize,
         18 => heap_free as extern "win64" fn(usize, u32, usize) -> i32 as usize,
+        174 => fls_alloc as *const () as usize,
+        175 => fls_get as *const () as usize,
+        176 => fls_set as *const () as usize,
+        177 => fls_free as *const () as usize,
         22 => xmem_alloc_default as extern "win64" fn(usize, u64) -> usize as usize,
         23 => xmem_free_default as extern "win64" fn(usize, u64) as usize,
         _ => 0,

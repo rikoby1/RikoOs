@@ -86,6 +86,60 @@ unsafe extern "win64" fn wcsncpy(target: *mut u16, source: *const u16, limit: us
     target
 }
 
+unsafe fn first_matching_byte(source: *const u8, chars: *const u8) -> usize {
+    let mut present = [false; 256];
+    let n = unsafe { length(chars, usize::MAX) };
+    for &byte in unsafe { std::slice::from_raw_parts(chars, n) } {
+        present[byte as usize] = true;
+    }
+    present[0] = true; // End of string is also a search boundary.
+    (0..usize::MAX).find(|&i| present[unsafe { source.add(i).read() } as usize]).unwrap()
+}
+
+unsafe extern "win64" fn strcspn(source: *const u8, chars: *const u8) -> usize {
+    unsafe { first_matching_byte(source, chars) }
+}
+
+unsafe extern "win64" fn strpbrk(source: *const u8, chars: *const u8) -> *const u8 {
+    let matched = unsafe { source.add(first_matching_byte(source, chars)) };
+    if unsafe { matched.read() } == 0 { ptr::null() } else { matched }
+}
+
+unsafe extern "win64" fn strcpy(target: *mut u8, source: *const u8) -> *mut u8 {
+    let count = unsafe { length(source, usize::MAX) } + 1;
+    unsafe { ptr::copy_nonoverlapping(source, target, count) };
+    target
+}
+
+unsafe extern "win64" fn strcat(target: *mut u8, source: *const u8) -> *mut u8 {
+    let end = unsafe { target.add(length(target, usize::MAX)) };
+    unsafe { strcpy(end, source) };
+    target
+}
+
+unsafe extern "win64" fn strncpy(target: *mut u8, source: *const u8, limit: usize) -> *mut u8 {
+    if limit != 0 {
+        let count = unsafe { length(source, limit) };
+        unsafe {
+            ptr::copy_nonoverlapping(source, target, count);
+            target.add(count).write_bytes(0, limit - count);
+        }
+    }
+    target
+}
+
+unsafe extern "win64" fn strncat(target: *mut u8, source: *const u8, limit: usize) -> *mut u8 {
+    let end = unsafe { target.add(length(target, usize::MAX)) };
+    if limit != 0 {
+        let count = unsafe { length(source, limit) };
+        unsafe {
+            ptr::copy_nonoverlapping(source, end, count);
+            end.add(count).write(0);
+        }
+    }
+    target
+}
+
 pub fn address(id: u32) -> usize {
     match id {
         161 => memchr as *const () as usize,
@@ -98,6 +152,12 @@ pub fn address(id: u32) -> usize {
         168 => wcslen as *const () as usize,
         169 => wcsncpy as *const () as usize,
         170 => wcsnlen as *const () as usize,
+        178 => strcspn as *const () as usize,
+        179 => strpbrk as *const () as usize,
+        180 => strcpy as *const () as usize,
+        181 => strcat as *const () as usize,
+        182 => strncpy as *const () as usize,
+        187 => strncat as *const () as usize,
         _ => 0,
     }
 }

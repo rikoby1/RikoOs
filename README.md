@@ -1,63 +1,41 @@
 # RikoOS Native
 
-RikoOS Native is an experimental research prototype for a USB-bootable, Windows-independent system for studying Xbox Series S compatibility on an x86-64 PC. **GTA VI playability is unverified.** The project owner reported that the first ISO booted from USB through the Debian login prompt on the target laptop. The corrected login and graphical session await a physical retest. Current evidence covers a synthetic Vulkan scene, selected storage behavior and offline executable inspection.
+RikoOS Native is an experimental Linux and Vulkan compatibility project for Xbox Series X|S software on x86-64 PCs. Its long-term goal is accurate, stable local Grand Theft Auto VI story-mode gameplay from a dedicated USB live system, using a native runtime without Windows, Wine or Proton. **Actual GTA VI gameplay has not been verified.** There is no verified in-game frame, FPS, input, audio or save/load result.
 
-The project is independent of Rockstar Games, Microsoft and Xbox. It contains source code, synthetic fixtures and build recipes. Game executables, console binaries and assets are supplied separately for authorized local research.
+This independent project distributes source code, build recipes and synthetic fixtures. It is unaffiliated with Rockstar Games, Microsoft or Xbox.
 
-## Hardware and tools
+## What has been tested
 
-- **Target** · ASUS ROG Strix G15 G513IC, Ryzen 7 4800H, 16 GiB RAM, Radeon integrated graphics and GeForce RTX 3050 Laptop GPU with 4 GiB VRAM. These are tested development specs. Minimum gameplay requirements are unknown.
-- **Live system** · x86-64 UEFI machine, separate USB boot media and a separate external USB drive for local game files. The intended layout keeps the game volume read-only.
-- **Development** · Python 3.10+ and Git. The GPU test also needs a C++17 toolchain, CMake 3.20+, Vulkan 1.1, `glslc`, `spirv-val` and the Khronos validation layer. The Tk UI test needs a graphical session with Tkinter. RikoProbe optionally uses `vulkaninfo`, `nvidia-smi` and `pefile`.
+| Environment | Result | Scope |
+| --- | --- | --- |
+| Physical USB boot on ASUS ROG Strix G15 G513IC | An operator booted Debian 13 Live and reached automatic login. The RikoOS graphical console opened through a manual Xorg session on tty2 after automatic Xorg repeatedly restarted on tty1. | A one-attempt-per-boot guard has synthetic coverage. The initial Xorg exit cause and a physical retest of the guard remain open. |
+| Same physical Linux session | The console automatically detected the external USB SSD and located the local GTA VI directory. AMD RADV and NVIDIA RTX 3050 Laptop NVK were usable. The Vulkan reference test exited 0 with zero validation errors. Idle RAM was about 900 MiB. | These operator-reported results cover the console, storage discovery and a synthetic Vulkan probe. The launch screen reported the missing Scarlett runtime. |
+| Windows AMD64, Radeon and RTX 3050 Laptop GPU | The integrated DirectStorage, RDNA2 and Vulkan test matched 12,288 pixels per GPU with zero validation errors. Each of two wrong-lane controls changed 3,456 pixels on NVIDIA. | Synthetic storage loads shader and draw records. A Wave64 compute stage reads both halves and writes the indirect buffer for two pipelines with separate descriptors. This integrated checkpoint still needs Linux verification. |
 
-## Develop from source
+The Windows source publication check passed 105 Python, 45 native gateway, three probe and 11 live-system tests. Six tests were skipped across those suites.
 
-From the checkout root:
+The static inventory contains **587 direct import records** and **599 records across seven adjacent DLLs**. It found **326 direct static candidates** (120 native names and 206 adjacent exports), one partial storage provider and **260 unresolved direct records**. The adjacent DLL chain has **275 unresolved records**. Static name or ordinal matches are tracked separately from independently tested behavior and title-level behavior. [Import inventory](IMPORT_STATUS.md)
+
+## Develop and test
+
+The project targets a Ryzen 7 4800H, 16 GiB RAM, Radeon integrated graphics and an RTX 3050 Laptop GPU with 4 GiB VRAM. Minimum gameplay requirements are unknown. Native tests use an x86-64 Linux or Windows host with Python 3.10+ and Rust 1.85 or newer. Graphics tests also require CMake 3.20+, a C++17 compiler, Vulkan 1.1 headers, loader and driver, `glslc`, `spirv-val` and the Khronos validation layer. The root-signature probe additionally requires `dxc`.
+
+Run from the repository root. These tests use project fixtures and require no game files.
 
 ```sh
 python -m unittest discover -s tests -v
 python -m runtime.check_native_gateway -v
 python -m unittest discover -s probe -v
-python -m unittest discover -s os -v
 python graphics/check.py
-python -m graphics.check_rdna2
+python -m graphics.check_integration
+python -m graphics.check_wave64
+python -m graphics.check_descriptors
 ```
 
-Run the GPU command before the OS suite to exercise the console's real GPU action. Environment-dependent tests can skip when Tk or the compiled renderer is unavailable. To inspect the host, run `python probe/rikoprobe.py --output hardware-report.json`. Keep raw reports local.
+Use `python3` on systems without a `python` alias. Run `python -m unittest discover -s os -v` for the live-system fixtures. Tk tests need Tkinter and a graphical session, and boot tests need a POSIX shell. A skip is recorded separately from a pass. Keep generated reports local.
 
-The native gateway test requires x86-64 and `rustc` with a working host linker. It runs an original mapped PE, a Win64/SysV argument probe, and Scarlett-style storage vtables. Its recorded host run is Windows. The Debian build recipe runs the same suite before image creation.
+The Debian Live recipe assumes an x86-64 Debian 13 builder, preferably a VM without host disk passthrough. Use separate USB boot media and external USB storage for physical tests. Check the selected device before writing any image. Secure Boot has not been verified. [Live-system build guide](os/README.md) | [Builder requirements](os/BUILD-ENVIRONMENT.md)
 
-From a Debian WSL2 terminal, `bash os/wsl-build.sh --check` runs the native and Python checks on the distro filesystem. Use `--iso` to attempt a Live image with the installed build prerequisites. Logs and any verified ISO are written under `.build/linux/` in the source checkout.
+## Contribute
 
-With `dxc` on PATH, run `python -m graphics.check_descriptors` to compile and inspect synthetic D3D12 1.0 and 1.1 root signatures.
-
-## Build the Debian Live ISO
-
-Use a disposable Debian 13 amd64 VM or a dedicated Linux builder with package mirror access, root and a Linux filesystem. In that environment, run as root:
-
-```sh
-sh os/prepare-builder.sh --install
-sh os/build.sh
-```
-
-The build recipe writes an ISO and SHA-256 checksum under `os/build-*/`. Test the ISO in a UEFI VM with host disk passthrough disabled. On a physical machine, use a dedicated USB and verify the target device before writing the image. The first physical boot reached tty1 and exposed an automatic-login failure. The revised recipe includes Debian's user-setup helper and keeps the text shell available if Xorg fails. [Builder comparison](os/BUILD-ENVIRONMENT.md)
-
-## Test evidence and limitations
-
-| Area | Result | Scope |
-| --- | --- | --- |
-| Runtime and shader formats | 87 Python tests passed and 23 compiled gateway tests passed on Windows. Two Linux-only tests were skipped | Synthetic mapped PE with ordered TLS and Win32 IAT binding, typed file and time imports, scoped TLS, cross-module IAT and export lookups, CRT initializers, AMD64 function-table lookup, virtual memory, and DirectStorage reads into mapped memory and across logical 64 KiB XMem pages |
-| Host probe | 3 tests passed | Synthetic package inventory and probe behavior. A local Windows probe also confirmed both GPUs and sampled USB I/O |
-| Live-system components | 13 tests passed | Windows-hosted storage, Tk, audio, controller, console fallback and ISO export tests. Physical login on the corrected image remains open |
-| Vulkan | 12,288 matching pixels per GPU, zero validation errors, 3,456 differences detected in the wrong-shader control | Synthetic textured triangle with separate texture and sampler descriptors on Radeon and RTX 3050 under Windows |
-| RDNA2 lowering probe | 12,288 matching pixels per GPU, zero validation errors, 1,728 differences for alternate ISA input 3,456 for the wrong descriptor element, and 1,728 with the SCC branch inverted | Original DXContainer fixture through selected RDNA2 scalar and vector operations, SPIR-V and Vulkan on Windows |
-
-The project owner reported all 14 gateway tests in the previous validation set passing in 3.447 seconds on Debian 13.5 under WSL2, including two-worker static TLS through GS. The owner also reported producing and copying a 962 MiB ISO to Windows. A later owner-reported Debian 13.5 WSL2 run passed all 18 native tests and 86 Python tests, with one Python test skipped. The current revision adds host CRT bindings, explicit process parameters, dependency-first DLL attach, critical sections and condition-variable tests. See [import coverage](IMPORT_STATUS.md) for the current metadata and behavior results.
-
-Run `python -m runtime.startup_check path/to/local.exe --dependencies --stage-image` to inspect an AMD64 PE and summarize missing symbol candidates, TLS, load configuration and unwind metadata. The optional flags inspect adjacent DLL exports and verify relocations and TLS in a non-executable memory copy. The command opens the title files read-only.
-
-Open issues include Linux validation of the latest gateway changes, title import coverage, Windows AMD64 exception dispatch, lazy delay-load dispatch, game-facing DirectStorage interface verification, BCPack, full XMem attributes, Xbox shader instruction and resource coverage, physical Linux drivers, game audio and controls, and game save/load. There are no verified gameplay FPS figures.
-
-RikoOS Native source is available under the [MIT License](LICENSE).
-
-[Architecture](ARCHITECTURE.md) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md) · [Licenses and provenance](LICENSES.md) · [Publishing source updates](RELEASING.md)
+The roadmap lists scoped tasks with testable outcomes. RikoOS Native's original source and documentation are available under the MIT License. Keep source references and required third-party notices in the provenance record. [Contribution guide](CONTRIBUTING.md) | [Roadmap](ROADMAP.md) | [Architecture](ARCHITECTURE.md) | [License and provenance](LICENSES.md)

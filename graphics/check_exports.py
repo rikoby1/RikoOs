@@ -44,7 +44,8 @@ def main():
             # The two adapters supply original GPU probe attributes to explicit VGPRs.
             code = struct.pack("<III", EXP_TAG | (POSITION0 << 4) | 0x80f, 0x03020100, 0xbf810000)
             stage, = extract_native_stages(make_container(code, kind=kind, wave_size=64))
-            position = "vec4(points[gl_VertexIndex], 0.0, 1.0)" if kind == 1 else "vec4(points[lane], 0.0, 1.0)"
+            index = "gl_VertexIndex" if kind == 1 else "lane"
+            position = f"vec4(geometry.points[{index}].xy, 0.0, 1.0)"
             source = (ROOT / f"scene.{suffix}").read_text(encoding="utf-8")
             if kind in archive:
                 item = archive[kind]

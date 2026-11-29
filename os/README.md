@@ -10,7 +10,7 @@ Derlemeye ayrılmış bir Debian 13 amd64 ortamında depo kökünden bağımlıl
 
 Windows'ta Debian WSL2 terminalinden depo köküne geçip `bash os/wsl-build.sh --check` ile native ABI ve açılış betiği testlerini çalıştır. `bash os/wsl-build.sh --iso` aynı testleri imajdan önce çalıştırır ve gerektiğinde terminalde `sudo` ister. Betik kaynakları WSL'nin ext4 dosya sistemine kopyalar. Root derleme dizinini özel tutar. Tamamlanan ISO ve checksum, çağıran kullanıcıya ait ext4 ara dizinine bırakılır. Ardından Windows tarafından görülen `.build/linux/run-*/` dizinine kopyalanıp doğrulanır.
 
-İlk ISO ASUS ROG Strix G15 üzerinde Debian Live menüsünü ve Linux tty1 ekranını açtı. Eski imajdaki `user-setup` eksikliği otomatik oturumu engelledi. Güncel tarif paketi doğrudan ekler ve Debian Live getty/PAM oturumunu kullanır. Failsafe menüsü metin oturumunu açık bırakır. Normal oturumda Xorg başlatma hatasından sonra tty1 kabuğu erişilebilir kalır.
+The first physical USB test reached Debian Live and tty1. The first image lacked user-setup, which prevented automatic login. In a later physical USB test automatic login worked, but Xorg kept restarting on tty1. The operator started the graphical console manually on tty2. The current recipe limits automatic Xorg to one attempt per boot. The initial Xorg exit cause and a physical retest of the guard remain open.
 
 Grafik menüsündeki doğrulama düğmesi imajla gelen Linux RikoGPU ikilisini çalıştırır ve gerçek piksel denetimini gösterir. Sistem menüsünde RikoProbe kullanıcının RAM tabanlı oturum dizinine hardware-report.json yazar.
 
@@ -24,7 +24,7 @@ Yazılabilir kayıt alanı için servis, algılanan oyun bölümüyle aynı fizi
 
 ## Doğrulama
 
-`python -m unittest discover -s os -p test_os.py -v` USB seçim kurallarını, paket seçimini, bağlanan aygıt değişimini, kontrolcü olaylarını, stereo PCM kanal ayrımını ve Tk menüsünü çalıştırır. Grafik oturumu olmayan test makinesinde Tk testi atlanır. Debian fiziksel açılışı, Secure Boot, sesin kulaklıktan dinlenmesi, USB/BT kontrolcü ile navigasyon ve Nouveau/NVK sürücüsünün fiziksel kullanılabilirliği açık testlerdir. Oyun çalıştırma eylemi eksik Scarlett backend'ini bildirir.
+Run `python -m unittest discover -s os -v` for USB selection, mount policy, session guards, controller events, stereo PCM and the Tk menu. The physical USB test detected the external SSD and local game directory automatically. AMD RADV and RTX 3050 NVK ran the synthetic Vulkan test with zero validation errors. Secure Boot, internal disk isolation and physical audio and controller checks remain open. The game launch action reports the missing Scarlett runtime.
 
 Açılış araması ve persistence davranışı Debian tarafından belgelenmiştir. [live-boot](https://manpages.debian.org/trixie/live-boot-doc/live-boot.7.en.html)
 

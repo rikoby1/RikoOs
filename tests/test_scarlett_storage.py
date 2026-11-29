@@ -1,5 +1,8 @@
 import ctypes as c
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier, Event
 from pathlib import Path
+import os
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -8,9 +11,9 @@ import zlib
 from runtime.asset_files import AssetFiles, InvalidAssetHandle
 from runtime.pages import PAGE_SIZE, PageMemory
 from runtime.scarlett_storage import (
-    E_INVALIDARG, E_INVALIDDATA, E_NOTIMPL, E_PENDING, PAGE_DESTINATION, S_OK, StorageQueue,
+    E_INVALIDARG, E_INVALIDDATA, E_NOTIMPL, E_OUTOFMEMORY, E_PENDING, PAGE_DESTINATION, S_OK, StorageQueue,
 )
-from runtime.stream import read_request
+from runtime.stream import read_file_at, read_request
 
 
 class GuestRequest(c.LittleEndianStructure):
@@ -22,8 +25,8 @@ class GuestRequest(c.LittleEndianStructure):
     ]
 
 
-def record(offset, size, capacity=16, flags=0, target=0x1000, page_offset=0):
-    return bytes(GuestRequest(flags, target, page_offset, capacity, 0x2000, offset, size, 0, 0, 0))
+def record(offset, size, capacity=16, flags=0, target=0x1000, page_offset=0, tag=0):
+    return bytes(GuestRequest(flags, target, page_offset, capacity, 0x2000, offset, size, 0, tag, 0))
 
 
 class ScarlettStorageTests(unittest.TestCase):
@@ -84,6 +87,73 @@ class ScarlettStorageTests(unittest.TestCase):
         self.assertIn("handle was closed", closed.detail)
         self.assertEqual(self.buf, b"bc" + b"!" * 14)
 
+    def test_parallel_queues_read_the_same_file_and_close_preserves_accepted_io(self):
+        assets = AssetFiles(self.file.parent, max_handles=2)
+        left, right = (assets.open(r"D:\fixture") for _ in range(2))
+        self.addCleanup(assets.close, right)
+        barrier = Barrier(3, timeout=5)
+        resume = Event()
+        buffers = [bytearray(2), bytearray(2)]
+        queues = [StorageQueue({0x2000: assets.storage_source(handle)}, {0x1000: buffer})
+                  for handle, buffer in zip((left, right), buffers)]
+        markers = []
+        for offset, queue in enumerate(queues):
+            queue.enqueue_request(record(offset, 2, capacity=2))
+            markers.append(queue.enqueue_status())
+
+        def hold(stream, offset, size):
+            barrier.wait()
+            if not resume.wait(5):
+                raise TimeoutError("Read test did not release both workers")
+            return read_file_at(stream, offset, size)
+
+        with patch("runtime.asset_files.read_file_at", side_effect=hold):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                work = [pool.submit(queue.submit) for queue in queues]
+                try:
+                    barrier.wait()
+                    self.assertEqual([m.hresult for m in markers], [E_PENDING, E_PENDING])
+                    assets.close(left)  # Removes the handle, but the worker still leases its stream.
+                    self.assertEqual(assets.size(right), self.file.stat().st_size)
+                    with self.assertRaises(OSError):
+                        assets.open(r"D:\fixture")  # The closing stream still occupies the FD budget.
+                finally:
+                    resume.set()
+                for item in work:
+                    item.result(timeout=5)
+        self.assertEqual([m.hresult for m in markers], [S_OK, S_OK])
+        self.assertEqual(buffers, [b"ab", b"bc"])
+        assets.close(assets.open(r"D:\fixture"))
+        queues[0].enqueue_request(record(0, 2, capacity=2))
+        stale = queues[0].enqueue_status()
+        queues[0].submit()
+        self.assertEqual(stale.hresult, E_INVALIDDATA)
+        self.assertEqual(buffers[0], b"ab")
+
+    @unittest.skipUnless(hasattr(os, "pread"), "POSIX pread required")
+    def test_pread_overlaps_on_one_open_stream_without_advancing_guest_cursor(self):
+        assets = AssetFiles(self.file.parent)
+        handle = assets.open(r"D:\fixture")
+        self.addCleanup(assets.close, handle)
+        twin = assets.duplicate(handle)
+        self.addCleanup(assets.close, twin)
+        self.assertEqual(assets.read(handle, 1), b"a")
+        sources = [assets.storage_source(handle), assets.storage_source(twin)]
+        rendezvous = Barrier(2, timeout=5)
+        descriptors = []
+
+        def synchronise(stream, offset, size):
+            descriptors.append(stream.fileno())
+            rendezvous.wait()
+            return read_file_at(stream, offset, size)
+
+        with patch("runtime.asset_files.read_file_at", side_effect=synchronise):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                tasks = [pool.submit(source.read_at, offset, 2) for offset, source in enumerate(sources)]
+                self.assertEqual([task.result(timeout=5) for task in tasks], [b"ab", b"bc"])
+        self.assertEqual(len(set(descriptors)), 1)
+        self.assertEqual((assets.read(handle, 1), assets.read(twin, 1)), (b"b", b"a"))
+
     def test_first_failure_and_marker_reset(self):
         self.queue.enqueue_request(record(4, len(self.compressed) - 1, flags=1))
         self.queue.submit()
@@ -106,6 +176,35 @@ class ScarlettStorageTests(unittest.TestCase):
         self.assertEqual(flags.hresult, E_NOTIMPL)
         self.assertEqual(target.hresult, E_INVALIDARG)
         self.assertEqual(self.buf, b"!" * 16)
+
+    def test_read_memory_pressure_completes_marker_and_allows_retry(self):
+        self.queue.enqueue_request(record(0, 4))
+        failed = self.queue.enqueue_status()
+        with patch("runtime.scarlett_storage.read_request", side_effect=MemoryError("staging allocation")):
+            self.queue.submit()
+        self.assertEqual((failed.hresult, failed.detail), (E_OUTOFMEMORY, "staging allocation"))
+        self.assertEqual(self.buf, b"!" * 16)
+        self.queue.enqueue_request(record(0, 4))
+        retry = self.queue.enqueue_status()
+        self.queue.submit()
+        self.assertEqual(retry.hresult, S_OK)
+        self.assertEqual(self.buf[:4], b"abcd")
+
+    def test_tag_cancellation_preserves_markers_and_ignores_later_enqueues(self):
+        other = bytearray(b"....")
+        self.queue.buffers[0x1008] = other
+        self.queue.enqueue_request(record(0, 4, tag=0xab))
+        first = self.queue.enqueue_status()
+        self.queue.enqueue_request(record(0, 1, capacity=4, target=0x1008, tag=0xbb))
+        with self.assertRaises(ValueError):
+            self.queue.cancel_requests_with_tag(-1, 0xa0)
+        self.queue.cancel_requests_with_tag(0xf0, 0xa0)
+        self.queue.enqueue_request(record(1, 2, capacity=4, target=0x1008, tag=0xab))
+        second = self.queue.enqueue_status()
+        self.queue.submit()
+        self.assertEqual((first.hresult, second.hresult), (S_OK, S_OK))
+        self.assertEqual(self.buf, b"!" * 16)
+        self.assertEqual(other, b"bc..")
 
     def test_capacity_and_malformed_record(self):
         queue = StorageQueue({}, {}, capacity=1)

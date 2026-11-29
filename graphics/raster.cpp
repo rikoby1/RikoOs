@@ -10,10 +10,13 @@
 #include <functional>
 #include <iostream>
 #include <limits>
+#include <iterator>
+#include <list>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <unordered_map>
 
 static void check(VkResult result, const char* name) {
     if (result != VK_SUCCESS)
@@ -39,6 +42,14 @@ static constexpr VkDeviceSize remaining(VkDeviceSize limit, VkDeviceSize used) {
 }
 static_assert(remaining(100, 80) == 20 && remaining(100, 101) == 0);
 
+constexpr VkDeviceSize MiB = 1024 * 1024;
+constexpr VkDeviceSize LaptopVram = 4096 * MiB;
+constexpr VkDeviceSize LaptopHeadroom = 256 * MiB;
+
+struct ResidentBudgetExceeded : std::runtime_error {
+    ResidentBudgetExceeded() : std::runtime_error("Device-local residency cap exceeded") {}
+};
+
 static bool supportsMesh(VkPhysicalDevice physical) {
     VkPhysicalDeviceMeshShaderFeaturesEXT mesh{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
     VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
@@ -56,19 +67,33 @@ struct Gpu {
     mutable std::array<VkDeviceSize, VK_MAX_MEMORY_HEAPS> live{};
     mutable std::array<VkDeviceSize, VK_MAX_MEMORY_HEAPS> peak{};
     bool hasBudget{};
+    VkDeviceSize localCap{};
+    VkDeviceSize localReserve{};
+    mutable VkDeviceSize localLive{};
     bool hasPipelineLibrary{};
     VkDevice device{};
     VkQueue queue{};
     VkCommandPool pool{};
     VkCommandBuffer cmd{};
     VkFence fence{};
+    bool submissionPending{};
     Cleanup cleanup;
 
-    explicit Gpu(VkPhysicalDevice physical, VkQueueFlagBits requiredQueue = VK_QUEUE_GRAPHICS_BIT,
-                 bool mesh = false, bool library = false)
+    explicit Gpu(VkPhysicalDevice physical, VkQueueFlags requiredQueue = VK_QUEUE_GRAPHICS_BIT,
+                 bool mesh = false, bool library = false, VkDeviceSize testCap = 0)
         : physical(physical) {
         vkGetPhysicalDeviceProperties(physical, &props);
         vkGetPhysicalDeviceMemoryProperties(physical, &memory);
+        VkDeviceSize largestLocal = 0;
+        for (uint32_t heap = 0; heap < memory.memoryHeapCount; ++heap)
+            if (deviceLocal(heap)) largestLocal = std::max(largestLocal, memory.memoryHeaps[heap].size);
+        if (testCap) {
+            localCap = testCap;
+        } else if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU &&
+                   largestLocal > LaptopHeadroom && largestLocal <= LaptopVram) {
+            localCap = largestLocal - LaptopHeadroom;
+            localReserve = LaptopHeadroom;
+        }
         uint32_t extensionCount = 0;
         VK_TRY(vkEnumerateDeviceExtensionProperties(physical, nullptr, &extensionCount, nullptr));
         std::vector<VkExtensionProperties> extensions(extensionCount);
@@ -82,7 +107,7 @@ struct Gpu {
         vkGetPhysicalDeviceQueueFamilyProperties(physical, &count, families.data());
         uint32_t family = 0;
         for (; family < count; ++family)
-            if (families[family].queueFlags & requiredQueue) break;
+            if ((families[family].queueFlags & requiredQueue) == requiredQueue) break;
         if (family == count) throw std::runtime_error("No queue supports the verification workload");
 
         float priority = 1;
@@ -154,7 +179,9 @@ struct Gpu {
         throw std::runtime_error("No suitable Vulkan memory type");
     }
 
-    void submit(const std::function<void(VkCommandBuffer)>& record) {
+    void submit(const std::function<void(VkCommandBuffer)>& record,
+                const std::function<void()>& beforeWait = {}) {
+        if (submissionPending) throw std::logic_error("The Vulkan queue is already in use");
         VK_TRY(vkResetCommandBuffer(cmd, 0));
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -166,13 +193,34 @@ struct Gpu {
         si.pCommandBuffers = &cmd;
         VK_TRY(vkResetFences(device, 1, &fence));
         VK_TRY(vkQueueSubmit(queue, 1, &si, fence));
-        VK_TRY(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX));
+        submissionPending = true;
+        const auto wait = [&] {
+            const auto result = vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
+            submissionPending = false;
+            check(result, "vkWaitForFences");
+        };
+        if (beforeWait) {
+            try {
+                beforeWait();
+            } catch (...) {
+                wait();
+                throw;
+            }
+        }
+        wait();
+    }
+
+    bool deviceLocal(uint32_t heap) const {
+        return (memory.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0;
     }
 
     void allocate(const VkMemoryAllocateInfo& info, Allocation& allocation) const {
         if (allocation.handle || info.memoryTypeIndex >= memory.memoryTypeCount)
             throw std::runtime_error("Invalid Vulkan allocation target");
         const uint32_t heap = memory.memoryTypes[info.memoryTypeIndex].heapIndex;
+        const bool local = deviceLocal(heap);
+        if (local && localCap && info.allocationSize > remaining(localCap, localLive))
+            throw ResidentBudgetExceeded();
         if (info.allocationSize > remaining(memory.memoryHeaps[heap].size, live[heap]))
             throw std::runtime_error("Allocations exceed Vulkan heap capacity");
         if (hasBudget) {
@@ -182,13 +230,15 @@ struct Gpu {
             properties.pNext = &budget;
             vkGetPhysicalDeviceMemoryProperties2(physical, &properties);
             const auto available = remaining(budget.heapBudget[heap], budget.heapUsage[heap]);
-            if (info.allocationSize > available)
+            const auto reserve = local ? std::min(localReserve, memory.memoryHeaps[heap].size / 16) : 0;
+            if (info.allocationSize > remaining(available, reserve))
                 throw std::runtime_error("Allocation exceeds available Vulkan heap budget");
         }
         VkDeviceMemory handle{};
         VK_TRY(vkAllocateMemory(device, &info, nullptr, &handle));
         allocation = {handle, info.allocationSize, heap};
         live[heap] += info.allocationSize;
+        if (local && localCap) localLive += info.allocationSize;
         peak[heap] = std::max(peak[heap], live[heap]);
     }
 
@@ -197,10 +247,14 @@ struct Gpu {
         vkFreeMemory(device, allocation.handle, nullptr);
         assert(live[allocation.heap] >= allocation.bytes);
         live[allocation.heap] -= allocation.bytes;
+        if (deviceLocal(allocation.heap) && localCap) localLive -= allocation.bytes;
         allocation = {};
     }
 
     void reportMemory(uint32_t index) const {
+        if (localLive) throw std::runtime_error("Device-local residency accounting did not return to zero");
+        if (localCap)
+            std::cout << "residency-policy\t" << index << '\t' << localCap << '\t' << localReserve << '\n';
         for (uint32_t heap = 0; heap < memory.memoryHeapCount; ++heap) {
             if (live[heap])
                 throw std::runtime_error("Vulkan allocations outlived the verification scope");
@@ -254,6 +308,26 @@ struct Buffer {
     }
 };
 
+static void verifyLocalBudget(Gpu& gpu, uint32_t index) {
+    constexpr VkDeviceSize allocationSize = 2 * MiB;
+    {
+        Buffer live(gpu, allocationSize, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        bool blocked = false;
+        try {
+            Buffer rejected(gpu, allocationSize, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        } catch (const ResidentBudgetExceeded&) {
+            blocked = true;
+        }
+        if (!blocked || gpu.localLive != live.allocation.bytes)
+            throw std::runtime_error("Vulkan residency test did not reject the second allocation cleanly");
+    }
+    Buffer retry(gpu, allocationSize, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (gpu.localLive != retry.allocation.bytes)
+        throw std::runtime_error("Vulkan residency test did not reclaim the released allocation");
+    std::cout << "residency-budget\t" << index << '\t' << gpu.props.deviceName
+              << '\t' << gpu.localCap << '\t' << retry.allocation.bytes << '\n';
+}
+
 static void barrier(VkCommandBuffer cmd, VkAccessFlags readAccess, VkPipelineStageFlags stage) {
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -281,6 +355,77 @@ static VkShaderModule shader(VkDevice device, const std::filesystem::path& path,
 }
 
 
+// Shared by the synthetic compute oracle and the integrated indirect path.
+class StorageCompute {
+    VkPipeline pipeline_{};
+    VkPipelineLayout layout_{};
+    VkDescriptorSet descriptor_{};
+    Cleanup cleanup;
+
+public:
+    StorageCompute(const Buffer& output, const std::filesystem::path& modulePath) {
+        const auto device = output.device;
+        VkDescriptorSetLayoutBinding binding{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT};
+        VkDescriptorSetLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        layoutInfo.bindingCount = 1;
+        layoutInfo.pBindings = &binding;
+        VkDescriptorSetLayout layout{};
+        VK_TRY(vkCreateDescriptorSetLayout(device, &layoutInfo, nullptr, &layout));
+        cleanup.calls.emplace_back([=]{ vkDestroyDescriptorSetLayout(device, layout, nullptr); });
+
+        VkPipelineLayoutCreateInfo pipelineLayoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        pipelineLayoutInfo.setLayoutCount = 1;
+        pipelineLayoutInfo.pSetLayouts = &layout;
+        VkPipelineLayout pipelineLayout{};
+        VK_TRY(vkCreatePipelineLayout(device, &pipelineLayoutInfo, nullptr, &pipelineLayout));
+        cleanup.calls.emplace_back([=]{ vkDestroyPipelineLayout(device, pipelineLayout, nullptr); });
+
+        VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1};
+        VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        poolInfo.maxSets = 1;
+        poolInfo.poolSizeCount = 1;
+        poolInfo.pPoolSizes = &poolSize;
+        VkDescriptorPool pool{};
+        VK_TRY(vkCreateDescriptorPool(device, &poolInfo, nullptr, &pool));
+        cleanup.calls.emplace_back([=]{ vkDestroyDescriptorPool(device, pool, nullptr); });
+
+        VkDescriptorSetAllocateInfo descriptorInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        descriptorInfo.descriptorPool = pool;
+        descriptorInfo.descriptorSetCount = 1;
+        descriptorInfo.pSetLayouts = &layout;
+        VkDescriptorSet descriptor{};
+        VK_TRY(vkAllocateDescriptorSets(device, &descriptorInfo, &descriptor));
+        VkDescriptorBufferInfo view{output.buffer, 0, output.size};
+        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        write.dstSet = descriptor;
+        write.descriptorCount = 1;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        write.pBufferInfo = &view;
+        vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+
+        const auto module = shader(device, modulePath, cleanup);
+        VkComputePipelineCreateInfo compute{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        compute.layout = pipelineLayout;
+        compute.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        compute.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        compute.stage.module = module;
+        compute.stage.pName = "main";
+        VkPipeline pipeline{};
+        VK_TRY(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &compute, nullptr, &pipeline));
+        cleanup.calls.emplace_back([=]{ vkDestroyPipeline(device, pipeline, nullptr); });
+        pipeline_ = pipeline;
+        layout_ = pipelineLayout;
+        descriptor_ = descriptor;
+    }
+
+    void dispatch(VkCommandBuffer cmd, uint32_t workgroups) const {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout_, 0, 1, &descriptor_, 0, nullptr);
+        vkCmdDispatch(cmd, workgroups, 1, 1);
+    }
+};
+
+
 static void verifyWave64(Gpu& gpu, const std::filesystem::path& shaders, uint32_t deviceIndex, int sourceLane) {
     constexpr uint32_t groups = 4, rounds = 2, lanes = 64, fields = 5;
     VkPhysicalDeviceSubgroupProperties subgroup{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
@@ -294,61 +439,10 @@ static void verifyWave64(Gpu& gpu, const std::filesystem::path& shaders, uint32_
     Buffer output(gpu, sizeof(uint32_t) * groups * rounds * lanes * fields,
                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-    Cleanup cleanup;
-    const auto device = gpu.device;
-    VkDescriptorSetLayoutBinding binding{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT};
-    VkDescriptorSetLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    layoutInfo.bindingCount = 1;
-    layoutInfo.pBindings = &binding;
-    VkDescriptorSetLayout layout{};
-    VK_TRY(vkCreateDescriptorSetLayout(device, &layoutInfo, nullptr, &layout));
-    cleanup.calls.emplace_back([=]{ vkDestroyDescriptorSetLayout(device, layout, nullptr); });
-
-    VkPipelineLayoutCreateInfo pipelineLayoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-    pipelineLayoutInfo.setLayoutCount = 1;
-    pipelineLayoutInfo.pSetLayouts = &layout;
-    VkPipelineLayout pipelineLayout{};
-    VK_TRY(vkCreatePipelineLayout(device, &pipelineLayoutInfo, nullptr, &pipelineLayout));
-    cleanup.calls.emplace_back([=]{ vkDestroyPipelineLayout(device, pipelineLayout, nullptr); });
-
-    VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1};
-    VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    poolInfo.maxSets = 1;
-    poolInfo.poolSizeCount = 1;
-    poolInfo.pPoolSizes = &poolSize;
-    VkDescriptorPool pool{};
-    VK_TRY(vkCreateDescriptorPool(device, &poolInfo, nullptr, &pool));
-    cleanup.calls.emplace_back([=]{ vkDestroyDescriptorPool(device, pool, nullptr); });
-
-    VkDescriptorSetAllocateInfo descriptorInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-    descriptorInfo.descriptorPool = pool;
-    descriptorInfo.descriptorSetCount = 1;
-    descriptorInfo.pSetLayouts = &layout;
-    VkDescriptorSet descriptor{};
-    VK_TRY(vkAllocateDescriptorSets(device, &descriptorInfo, &descriptor));
-    VkDescriptorBufferInfo view{output.buffer, 0, output.size};
-    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    write.dstSet = descriptor;
-    write.descriptorCount = 1;
-    write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    write.pBufferInfo = &view;
-    vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
-
-    const auto module = shader(device, shaders / "wave64_probe.comp.spv", cleanup);
-    VkComputePipelineCreateInfo compute{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-    compute.layout = pipelineLayout;
-    compute.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
-    compute.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-    compute.stage.module = module;
-    compute.stage.pName = "main";
-    VkPipeline pipeline{};
-    VK_TRY(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &compute, nullptr, &pipeline));
-    cleanup.calls.emplace_back([=]{ vkDestroyPipeline(device, pipeline, nullptr); });
+    StorageCompute compute(output, shaders / "wave64_probe.comp.spv");
 
     gpu.submit([&](VkCommandBuffer cmd) {
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &descriptor, 0, nullptr);
-        vkCmdDispatch(cmd, groups, 1, 1);
+        compute.dispatch(cmd, groups);
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
         mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
@@ -390,7 +484,8 @@ struct Image {
     static constexpr VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
     Cleanup cleanup;
 
-    Image(const Gpu& gpu, VkExtent3D size, VkImageUsageFlags usage) : device(gpu.device), extent(size) {
+    Image(const Gpu& gpu, VkExtent3D size, VkImageUsageFlags usage,
+          const std::function<void(VkDeviceSize)>& admit = {}) : device(gpu.device), extent(size) {
         VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         ii.imageType = VK_IMAGE_TYPE_2D;
         ii.extent = size;
@@ -406,6 +501,7 @@ struct Image {
         });
         VkMemoryRequirements mr{};
         vkGetImageMemoryRequirements(device, image, &mr);
+        if (admit) admit(mr.size);
         VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
         ai.memoryTypeIndex = gpu.type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         ai.allocationSize = mr.size;
@@ -420,11 +516,9 @@ struct Image {
     }
 };
 
-static void uploadTexture(Gpu& gpu, const Image& texture, bool reference) {
-    Buffer staging(gpu,16,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
-    const uint8_t texels[]{0,255,0,255, 255,255,0,255, 255,255,0,255, 0,255,0,255};
-    const uint8_t negative[]{255,0,255,255, 255,0,255,255, 255,0,255,255, 255,0,255,255};
-    std::memcpy(staging.mapping, reference ? texels : negative, sizeof(texels));
+static void uploadTexture(Gpu& gpu, const Image& texture, const std::vector<uint8_t>& texels) {
+    Buffer staging(gpu,texels.size(),VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+    std::memcpy(staging.mapping, texels.data(), texels.size());
     staging.sync(true);
     gpu.submit([&](VkCommandBuffer cmd) {
         VkImageMemoryBarrier layout{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -449,20 +543,170 @@ static void uploadTexture(Gpu& gpu, const Image& texture, bool reference) {
     });
 }
 
+class TextureCache {
+    struct Entry {
+        uint64_t key;
+        std::shared_ptr<const Image> image;
+    };
+
+    Gpu& gpu;
+    VkDeviceSize limit;
+    VkDeviceSize resident = 0;
+    // MRU at the back. The graphics probe uses a single queue and owns this
+    // list on the recording thread. Descriptor sets keep strong read leases.
+    std::list<Entry> entries;
+    std::unordered_map<uint64_t, std::list<Entry>::iterator> lookup;
+
+    void admit(VkDeviceSize bytes) {
+        if (bytes > limit || (gpu.localCap && bytes > gpu.localCap))
+            throw ResidentBudgetExceeded();
+        auto required = bytes - std::min(bytes, remaining(limit, resident));
+        if (gpu.localCap)
+            required = std::max(required, bytes - std::min(bytes, remaining(gpu.localCap, gpu.localLive)));
+        if (!required) {
+            if (gpu.submissionPending) throw std::logic_error("Texture upload requires an idle recording queue");
+            return;
+        }
+        VkDeviceSize available = 0;
+        for (const auto& entry : entries)
+            if (entry.image.use_count() == 1) available += entry.image->allocation.bytes;
+        if (available < required) throw ResidentBudgetExceeded();
+        if (gpu.submissionPending) throw std::logic_error("Texture upload requires an idle recording queue");
+        for (auto it = entries.begin(); required;) {
+            if (it->image.use_count() != 1) {
+                ++it;
+                continue;
+            }
+            const auto reclaimed = it->image->allocation.bytes;
+            resident -= reclaimed;
+            required = remaining(required, reclaimed);
+            lookup.erase(it->key);
+            it = entries.erase(it);
+        }
+    }
+
+public:
+    explicit TextureCache(Gpu& owner, VkDeviceSize bytes = 64 * MiB) : gpu(owner), limit(bytes) {}
+
+    std::shared_ptr<const Image> get(uint64_t key, VkExtent3D extent, const std::vector<uint8_t>& pixels) {
+        // Keys represent immutable uploads. A texture revision must use a new key.
+        const auto found = lookup.find(key);
+        if (found != lookup.end()) {
+            const auto entry = found->second;
+            if (entry->image->extent.width != extent.width || entry->image->extent.height != extent.height || extent.depth != 1)
+                throw std::invalid_argument("Texture cache key reused with a different extent");
+            entries.splice(entries.end(), entries, entry);
+            return entry->image;
+        }
+        if (!extent.width || !extent.height || extent.depth != 1 ||
+            extent.width > gpu.props.limits.maxImageDimension2D ||
+            extent.height > gpu.props.limits.maxImageDimension2D ||
+            pixels.size() % 4 || pixels.size() / 4 % extent.width || pixels.size() / 4 / extent.width != extent.height)
+            throw std::invalid_argument("Invalid RGBA8 texture extent or byte count");
+        auto image = std::make_shared<Image>(gpu, extent, VK_IMAGE_USAGE_SAMPLED_BIT |
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+            [&](VkDeviceSize bytes) { admit(bytes); });
+        uploadTexture(gpu, *image, pixels);
+        entries.push_back({key, image});
+        try {
+            lookup.emplace(key, std::prev(entries.end()));
+        } catch (...) {
+            entries.pop_back();
+            throw;
+        }
+        resident += image->allocation.bytes;
+        return image;
+    }
+
+    bool contains(uint64_t key) const {
+        return lookup.find(key) != lookup.end();
+    }
+
+    void capAtCurrentResidency() {
+        limit = resident;
+    }
+};
+
+static void verifyTextureCache(Gpu& gpu, uint32_t index) {
+    TextureCache cache(gpu);
+    constexpr VkExtent3D extent{64,64,1};
+    const std::vector<uint8_t> red(64 * 64 * 4, 0x35);
+    const std::vector<uint8_t> blue(red.size(), 0xba);
+    Buffer readback(gpu, red.size(), VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+    const auto readTexture = [&](const Image& image, const std::function<void()>& beforeWait = {}) {
+        gpu.submit([&](VkCommandBuffer cmd) {
+            VkImageMemoryBarrier layout{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            layout.image = image.image;
+            layout.srcQueueFamilyIndex = layout.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            layout.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            layout.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            layout.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            layout.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            layout.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 0, 0, nullptr, 0, nullptr, 1, &layout);
+            VkBufferImageCopy copy{};
+            copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            copy.imageExtent = extent;
+            vkCmdCopyImageToBuffer(cmd, image.image, layout.newLayout, readback.buffer, 1, &copy);
+            std::swap(layout.oldLayout, layout.newLayout);
+            std::swap(layout.srcAccessMask, layout.dstAccessMask);
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                 0, 0, nullptr, 0, nullptr, 1, &layout);
+            barrier(cmd, VK_ACCESS_HOST_READ_BIT, VK_PIPELINE_STAGE_HOST_BIT);
+        }, beforeWait);
+        readback.sync(false);
+    };
+    {
+        auto first = cache.get(1, extent, red);
+        auto second = cache.get(2, extent, blue);
+        cache.capAtCurrentResidency();
+        if (cache.get(1, extent, red) != first)
+            throw std::runtime_error("Texture cache hit changed the image");
+        readTexture(*first, [&] {
+            try {
+                cache.get(3, extent, blue);
+            } catch (const ResidentBudgetExceeded&) {
+                return;
+            }
+            throw std::runtime_error("In-flight textures did not block eviction");
+        });
+    }
+    if (std::memcmp(readback.mapping, red.data(), red.size()))
+        throw std::runtime_error("Texture readback changed while GPU work held a lease");
+    auto replacement = cache.get(3, extent, blue);
+    if (!cache.contains(1) || cache.contains(2) || !cache.contains(3))
+        throw std::runtime_error("Texture cache failed least-recently-used eviction after fence completion");
+    readTexture(*replacement);
+    if (std::memcmp(readback.mapping, blue.data(), blue.size()))
+        throw std::runtime_error("Replacement texture differs after LRU eviction");
+    std::cout << "texture-cache\t" << index << '\t' << gpu.props.deviceName
+              << '\t' << red.size() << '\t' << replacement->allocation.bytes << '\n';
+}
+
 struct TextureSet {
-    std::array<VkDescriptorSetLayout, 2> layouts{};
-    std::array<VkDescriptorSet, 2> sets{};
+    std::array<VkDescriptorSetLayout, 3> layouts{};
+    std::array<VkDescriptorSet, 3> sets{};
+    std::array<std::shared_ptr<const Image>, 2> textures;
+    Buffer geometry;
     Cleanup cleanup;
 
-    TextureSet(VkDevice device, const Image& texture, const Image& negative) {
+    TextureSet(Gpu& gpu, std::shared_ptr<const Image> texture, std::shared_ptr<const Image> negative, bool mesh)
+        : textures{std::move(negative), std::move(texture)}, geometry(gpu, 64, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, 0, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) {
+        const auto device = gpu.device;
+        const float inputs[16] = {-0.75f,-0.75f,0,0, 0.75f,-0.75f,0,0, -0.75f,0.75f,0,0, 1,1,1,1};
+        std::memcpy(geometry.mapping, inputs, sizeof(inputs));
+        geometry.sync(true);
+        const VkShaderStageFlags geometryStage = mesh ? VK_SHADER_STAGE_MESH_BIT_EXT : VK_SHADER_STAGE_VERTEX_BIT;
         VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
         si.minFilter = si.magFilter = VK_FILTER_NEAREST;
         VkSampler sampler{};
         VK_TRY(vkCreateSampler(device,&si,nullptr,&sampler));
         cleanup.calls.emplace_back([=]{ vkDestroySampler(device,sampler,nullptr); });
-        const std::array<VkDescriptorSetLayoutBinding, 2> bindings{{
+        const std::array<VkDescriptorSetLayoutBinding, 3> bindings{{
             {2, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
             {0, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, geometryStage | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         }};
         for (size_t i = 0; i < layouts.size(); ++i) {
             VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
@@ -472,8 +716,8 @@ struct TextureSet {
             const auto layout = layouts[i];
             cleanup.calls.emplace_back([=]{ vkDestroyDescriptorSetLayout(device,layout,nullptr); });
         }
-        const std::array<VkDescriptorPoolSize, 2> sizes{{
-            {bindings[0].descriptorType, 2}, {bindings[1].descriptorType, 1},
+        const std::array<VkDescriptorPoolSize, 3> sizes{{
+            {bindings[0].descriptorType, 2}, {bindings[1].descriptorType, 1}, {bindings[2].descriptorType, 1},
         }};
         VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         pi.maxSets = static_cast<uint32_t>(sets.size());
@@ -488,11 +732,12 @@ struct TextureSet {
         ai.descriptorSetCount = static_cast<uint32_t>(sets.size());
         VK_TRY(vkAllocateDescriptorSets(device,&ai,sets.data()));
         const std::array<VkDescriptorImageInfo, 3> descriptors{{
-            {VK_NULL_HANDLE, negative.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-            {VK_NULL_HANDLE, texture.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+            {VK_NULL_HANDLE, textures[0]->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+            {VK_NULL_HANDLE, textures[1]->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
             {sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED},
         }};
-        std::array<VkWriteDescriptorSet, 2> writes{};
+        const VkDescriptorBufferInfo uniform{geometry.buffer, 0, geometry.size};
+        std::array<VkWriteDescriptorSet, 3> writes{};
         for (size_t i = 0; i < writes.size(); ++i) {
             auto& write = writes[i];
             write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -500,7 +745,8 @@ struct TextureSet {
             write.dstBinding = bindings[i].binding;
             write.descriptorType = bindings[i].descriptorType;
             write.descriptorCount = bindings[i].descriptorCount;
-            write.pImageInfo = &descriptors[i == 0 ? 0 : 2];
+            if (i == 2) write.pBufferInfo = &uniform;
+            else write.pImageInfo = &descriptors[i == 0 ? 0 : 2];
         }
         vkUpdateDescriptorSets(device,static_cast<uint32_t>(writes.size()),writes.data(),0,nullptr);
     }
@@ -567,15 +813,59 @@ static VkPipeline buildGraphicsPipeline(const Gpu& gpu, const VkGraphicsPipeline
     return create(executable);
 }
 
-static size_t raster(Gpu& gpu, const std::filesystem::path& shaders, bool mesh = false, bool vertexParams = false) {
+static std::vector<VkDrawIndirectCommand> readIndirectDraws(const std::filesystem::path& path) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file) throw std::runtime_error("Missing indirect draw packet");
+    std::vector<VkDrawIndirectCommand> commands;
+    static_assert(sizeof(VkDrawIndirectCommand) == 16);
+    std::array<uint8_t, sizeof(VkDrawIndirectCommand)> bytes{};
+    while (file.read(reinterpret_cast<char*>(bytes.data()), bytes.size())) {
+        if (commands.size() == 2) throw std::runtime_error("At most two indirect draw packets are supported");
+        const auto word = [&](size_t at) {
+            return uint32_t(bytes[at]) | uint32_t(bytes[at + 1]) << 8 |
+                   uint32_t(bytes[at + 2]) << 16 | uint32_t(bytes[at + 3]) << 24;
+        };
+        const VkDrawIndirectCommand command{word(0), word(4), word(8), word(12)};
+        // Each fixture draw has a three-entry geometry descriptor.
+        if ((command.vertexCount != 0 && command.vertexCount != 3) || command.instanceCount != 1 ||
+            command.firstVertex || command.firstInstance)
+            throw std::runtime_error("Indirect draw exceeds the reference geometry");
+        commands.push_back(command);
+    }
+    if (file.bad() || !file.eof() || file.gcount() != 0 || commands.empty())
+        throw std::runtime_error("Incomplete indirect draw packet stream");
+    return commands;
+}
+
+static size_t raster(Gpu& gpu, const std::filesystem::path& shaders, bool mesh = false,
+                     bool vertexParams = false, bool indirect = false, bool computeIndirect = false) {
     constexpr uint32_t w = 128, h = 96;
     VkDevice device = gpu.device;
+    std::unique_ptr<Buffer> draws;
+    std::unique_ptr<StorageCompute> gate;
+    bool split = false;
+    if (indirect) {
+        const auto commands = readIndirectDraws(shaders / "draw.bin");
+        split = commands.size() == 2;
+        const auto size = commands.size() * sizeof(VkDrawIndirectCommand);
+        VkBufferUsageFlags usage = VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+        if (computeIndirect) usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        draws = std::make_unique<Buffer>(gpu, size, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, 0, usage);
+        std::memcpy(draws->mapping, commands.data(), size);
+        draws->sync(true);
+        if (computeIndirect)
+            gate = std::make_unique<StorageCompute>(*draws, shaders / "scene.indirect.comp.spv");
+    }
     Image target(gpu,{w,h,1},VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
-    Image texture(gpu,{2,2,1},VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
-    Image negative(gpu,{2,2,1},VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
-    uploadTexture(gpu, texture, true);
-    uploadTexture(gpu, negative, false);
-    TextureSet textureSet(device, texture, negative);
+    TextureCache cache(gpu);
+    auto texture = cache.get(0, {2,2,1}, {0,255,0,255, 255,255,0,255, 255,255,0,255, 0,255,0,255});
+    auto negative = cache.get(1, {2,2,1}, {255,0,255,255, 255,0,255,255, 255,0,255,255, 255,0,255,255});
+    TextureSet textureSet(gpu, std::move(texture), negative, mesh);
+    std::unique_ptr<TextureSet> secondary;
+    if (split) {
+        auto material = cache.get(2, {2,2,1}, {0,0,128,255, 0,255,128,255, 0,255,128,255, 0,0,128,255});
+        secondary = std::make_unique<TextureSet>(gpu, std::move(material), std::move(negative), false);
+    }
     Cleanup cleanup;
 
     VkAttachmentDescription attachment{};
@@ -639,8 +929,9 @@ static size_t raster(Gpu& gpu, const std::filesystem::path& shaders, bool mesh =
     VkPipelineVertexInputStateCreateInfo vertices{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
     assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-    VkViewport viewport{0,0,float(w),float(h),0,1};
-    VkRect2D scissor{{0,0},{w,h}};
+    const auto viewWidth = split ? w / 2 : w;
+    VkViewport viewport{0,0,float(viewWidth),float(h),0,1};
+    VkRect2D scissor{{0,0},{viewWidth,h}};
     VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
     vp.scissorCount = vp.viewportCount = 1;
     vp.pViewports = &viewport;
@@ -667,26 +958,49 @@ static size_t raster(Gpu& gpu, const std::filesystem::path& shaders, bool mesh =
     pi.pMultisampleState = &ms;
     pi.pColorBlendState = &bs;
     const auto pipeline = buildGraphicsPipeline(gpu, pi, cleanup);
+    VkPipeline secondPipeline{};
+    if (split) {
+        viewport.x = float(viewWidth);
+        scissor.offset.x = static_cast<int32_t>(viewWidth);
+        stages[1].module = shader(device, shaders / "scene.second.frag.spv", cleanup);
+        secondPipeline = buildGraphicsPipeline(gpu, pi, cleanup);
+    }
     Buffer readback(gpu,w*h*4,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
     const auto drawMesh = mesh ? reinterpret_cast<PFN_vkCmdDrawMeshTasksEXT>(
         vkGetDeviceProcAddr(device, "vkCmdDrawMeshTasksEXT")) : nullptr;
     if (mesh && !drawMesh) throw std::runtime_error("Mesh draw entry point missing");
     gpu.submit([&](VkCommandBuffer cmd) {
+        if (gate) {
+            gate->dispatch(cmd, 1);
+            VkBufferMemoryBarrier generated{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+            generated.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            generated.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+            generated.srcQueueFamilyIndex = generated.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            generated.buffer = draws->buffer;
+            generated.size = draws->size;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+                                 0, 0, nullptr, 1, &generated, 0, nullptr);
+        }
         VkClearValue clear{};
         clear.color.float32[2] = clear.color.float32[3] = 1;
         VkRenderPassBeginInfo begin{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
         begin.renderPass = renderPass;
         begin.framebuffer = framebuffer;
-        begin.renderArea = scissor;
+        begin.renderArea = {{0,0},{w,h}};
         begin.clearValueCount = 1;
         begin.pClearValues = &clear;
         vkCmdBeginRenderPass(cmd, &begin, VK_SUBPASS_CONTENTS_INLINE);
-        vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline);
-        vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,layout,0,
-                                static_cast<uint32_t>(textureSet.sets.size()),textureSet.sets.data(),0,nullptr);
-        vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(shaderInput), shaderInput.data());
-        if (drawMesh) drawMesh(cmd, 1, 1, 1);
-        else vkCmdDraw(cmd, 3, 1, 0, 0);
+        const auto recordDraw = [&](VkPipeline active, const TextureSet& sets, VkDeviceSize offset) {
+            vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,active);
+            vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,layout,0,
+                                    static_cast<uint32_t>(sets.sets.size()),sets.sets.data(),0,nullptr);
+            vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(shaderInput), shaderInput.data());
+            if (drawMesh) drawMesh(cmd, 1, 1, 1);
+            else if (draws) vkCmdDrawIndirect(cmd, draws->buffer, offset, 1, sizeof(VkDrawIndirectCommand));
+            else vkCmdDraw(cmd, 3, 1, 0, 0);
+        };
+        recordDraw(pipeline, textureSet, 0);
+        if (secondPipeline) recordDraw(secondPipeline, *secondary, sizeof(VkDrawIndirectCommand));
         vkCmdEndRenderPass(cmd);
         VkBufferImageCopy region{};
         region.imageExtent = target.extent;
@@ -697,10 +1011,17 @@ static size_t raster(Gpu& gpu, const std::filesystem::path& shaders, bool mesh =
     readback.sync(false);
     const auto* pixels = static_cast<const uint8_t*>(readback.mapping);
     size_t mismatched = 0;
+    const int width = static_cast<int>(viewWidth);
+    const int span = width * 3 / 4;
     for (int y = 0; y < int(h); ++y) for (int x = 0; x < int(w); ++x) {
-        const bool inside = x >= 16 && y >= 12 && (2*x+1-32)*72 + (2*y+1-24)*96 < 2*96*72;
-        const uint8_t red = inside && ((x/8 + y/8) % 2) ? 255 : 0;
-        std::array<uint8_t,4> expected{red, uint8_t(inside ? 255 : 0), uint8_t(inside ? 0 : 255), 255};
+        const int localX = x % width;
+        const bool inside = localX >= width / 8 && y >= 12 &&
+                            (2*localX+1-width/4)*72 + (2*y+1-24)*span < 2*span*72;
+        const uint8_t checker = ((x/8 + y/8) % 2) ? 255 : 0;
+        std::array<uint8_t,4> expected{0, 0, 255, 255};
+        if (inside)
+            expected = split && x >= width ? std::array<uint8_t,4>{0, checker, 128, 255}
+                                          : std::array<uint8_t,4>{checker, 255, 0, 255};
         if (vertexParams)
             expected = {uint8_t(x < int(w / 2) ? 255 : 0), uint8_t(y >= int(h / 2) ? 255 : 0), 255, 255};
         mismatched += std::memcmp(expected.data(), pixels+4*(w*y+x), 4) != 0;
@@ -889,7 +1210,9 @@ static void run(const std::filesystem::path& shaders, bool validation, int selec
     const bool wave64 = mode == "wave64", mesh = mode == "mesh";
     const bool vertexParams = mode == "vertex-params" || pipelineLibrary;
     bool linkedPipeline = false;
-    const bool dirtyUpload = mode == "dirty-upload";
+    const bool dirtyUpload = mode == "dirty-upload", budgetTest = mode == "residency-budget";
+    const bool textureCacheTest = mode == "texture-cache";
+    const bool computeIndirect = mode == "indirect-compute";
     VkApplicationInfo ai{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     ai.apiVersion = mesh ? VK_API_VERSION_1_2 : VK_API_VERSION_1_1;
     ai.pApplicationName = "RikoGPU reference";
@@ -938,8 +1261,18 @@ static void run(const std::filesystem::path& shaders, bool validation, int selec
             std::cout << "mesh_unavailable\t" << i << '\n';
             continue;
         }
-        gpus[i] = std::make_unique<Gpu>(devices[i], wave64 ? VK_QUEUE_COMPUTE_BIT : VK_QUEUE_GRAPHICS_BIT, mesh, pipelineLibrary);
+        VkQueueFlags requiredQueue = wave64 ? VK_QUEUE_COMPUTE_BIT : VK_QUEUE_GRAPHICS_BIT;
+        if (computeIndirect) requiredQueue |= VK_QUEUE_COMPUTE_BIT;
+        gpus[i] = std::make_unique<Gpu>(devices[i], requiredQueue, mesh, pipelineLibrary, budgetTest ? 3 * MiB : 0);
         auto& gpu = *gpus[i];
+        if (textureCacheTest) {
+            verifyTextureCache(gpu, i);
+            continue;
+        }
+        if (budgetTest) {
+            verifyLocalBudget(gpu, i);
+            continue;
+        }
         if (wave64) {
             verifyWave64(gpu, shaders, i, sourceLane);
             continue;
@@ -952,7 +1285,7 @@ static void run(const std::filesystem::path& shaders, bool validation, int selec
             std::cout << "pipeline\t" << i << '\t' << (gpu.hasPipelineLibrary ? "linked" : "monolithic") << '\n';
             linkedPipeline |= gpu.hasPipelineLibrary;
         }
-        auto mismatched = raster(gpu, shaders, mesh, vertexParams);
+        auto mismatched = raster(gpu, shaders, mesh, vertexParams, mode == "indirect" || computeIndirect, computeIndirect);
         std::cout << (mesh ? "mesh\t" : "raster\t") << i << '\t' << gpu.props.deviceName << '\t' << gpu.props.vendorID
                   << '\t' << gpu.props.deviceID << '\t' << mismatched << '\t' << gpu.props.driverVersion
                   << '\t' << gpu.props.apiVersion << '\n';
@@ -975,9 +1308,9 @@ int main(int argc, char** argv) {
         const bool wave64 = mode == "wave64";
         if (argc < 2 || argc > 6 ||
             (mode != "raster" && mode != "mesh" && mode != "vertex-params" &&
-             mode != "vertex-library" && mode != "dirty-upload" && !wave64) ||
+             mode != "vertex-library" && mode != "dirty-upload" && mode != "residency-budget" && mode != "texture-cache" && mode != "indirect" && mode != "indirect-compute" && !wave64) ||
             (argc == 6 && !wave64))
-            throw std::runtime_error("rikogpu SHADER_DIR [on|off] [GPU_INDEX] [raster|mesh|vertex-params|vertex-library|dirty-upload|wave64 [SOURCE_LANE]]");
+            throw std::runtime_error("rikogpu SHADER_DIR [on|off] [GPU_INDEX] [raster|mesh|vertex-params|vertex-library|dirty-upload|residency-budget|texture-cache|indirect|indirect-compute|wave64 [SOURCE_LANE]]");
         const bool validation = argc < 3 || std::string(argv[2]) == "on";
         const int selected = argc < 4 ? -1 : std::stoi(argv[3]);
         const int sourceLane = argc < 6 ? -1 : std::stoi(argv[5]);

@@ -1,5 +1,5 @@
 //! Scoped lookup of the AMD64 PE runtime-function table.
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::mem::{align_of, size_of};
 
 use super::native_win32;
@@ -30,6 +30,7 @@ struct FunctionTable {
 
 thread_local! {
     static ACTIVE: RefCell<Vec<FunctionTable>> = const { RefCell::new(Vec::new()) };
+    static STACK_CEILING: Cell<usize> = const { Cell::new(0) };
 }
 
 struct Restore(Vec<FunctionTable>);
@@ -113,6 +114,32 @@ pub unsafe fn with_tables(
     }
     let _restore = Restore(ACTIVE.with(|active| active.replace(tables)));
     run()
+}
+
+pub fn with_stack_boundary(ceiling: usize, run: impl FnOnce() -> u32) -> u32 {
+    struct RestoreStack(usize);
+    impl Drop for RestoreStack {
+        fn drop(&mut self) {
+            STACK_CEILING.with(|active| active.set(self.0));
+        }
+    }
+    let _restore = RestoreStack(STACK_CEILING.with(|active| active.replace(ceiling)));
+    run()
+}
+
+/// The output must be a host-owned, writable, non-overlapping buffer.
+/// Only the current worker can copy its active stack, synchronously.
+pub unsafe fn copy_stack(rsp: usize, output: *mut u8, length: usize) -> u32 {
+    let ceiling = STACK_CEILING.with(Cell::get);
+    let current: usize;
+    unsafe { std::arch::asm!("mov {}, rsp", out(reg) current, options(nomem, nostack, preserves_flags)) };
+    if output.is_null() || !(8..=64 * 1024).contains(&length)
+        || rsp < current || rsp.checked_add(length).is_none_or(|end| end > ceiling)
+    {
+        return 0x8007_0057;
+    }
+    unsafe { std::ptr::copy_nonoverlapping(rsp as *const u8, output, length) };
+    0
 }
 
 fn module_for(pc: usize) -> Option<FunctionTable> {

@@ -30,6 +30,10 @@ THREAD_SYMBOLS = (
 )
 
 
+FLS_SYMBOLS = tuple(("api-ms-win-core-fibers-l1-1-0.dll", name)
+                    for name in ("FlsAlloc", "FlsGetValue", "FlsSetValue", "FlsFree"))
+
+
 TIME_SYMBOLS = (
     ("api-ms-win-core-sysinfo-l1-1-0.dll", "GetTickCount64"),
     ("api-ms-win-core-sysinfo-l1-1-0.dll", "GetSystemTimeAsFileTime"),
@@ -163,6 +167,22 @@ CRT_STRING_SYMBOLS = tuple(("vcruntime140.dll", name) for name in (
 ))
 
 
+CRT_DECOMPOSE_SYMBOLS = tuple(("api-ms-win-crt-math-l1-1-0.dll", name) for name in (
+    "modf", "modff", "frexp", "_isnan",
+))
+
+CRT_INTEGER_SYMBOLS = tuple(("api-ms-win-crt-convert-l1-1-0.dll", name) for name in (
+    "strtol", "strtoul", "strtoll", "strtoull", "_strtoi64", "_strtoui64", "atoi", "atol", "atoll",
+))
+
+CRT_STRNCAT = ("api-ms-win-crt-string-l1-1-0.dll", "strncat")
+
+
+CRT_NARROW_STRING_SYMBOLS = tuple(("api-ms-win-crt-string-l1-1-0.dll", name) for name in (
+    "strcspn", "strpbrk", "strcpy", "strcat", "strncpy",
+))
+
+
 SYNC_SYMBOLS = tuple(("api-ms-win-core-synch-l1-1-0.dll", name) for name in (
     "InitializeCriticalSection", "InitializeCriticalSectionAndSpinCount", "InitializeCriticalSectionEx",
     "EnterCriticalSection", "TryEnterCriticalSection", "LeaveCriticalSection", "DeleteCriticalSection",
@@ -189,15 +209,16 @@ _KERNEL32_EXPORTS = frozenset({
     "InitializeCriticalSection", "EnterCriticalSection", "LeaveCriticalSection", "DeleteCriticalSection",
     "IsProcessorFeaturePresent", "WakeAllConditionVariable", "AcquireSRWLockExclusive", "ReleaseSRWLockExclusive",
     "SetUnhandledExceptionFilter", "SleepConditionVariableSRW", "RtlCaptureContext",
+    "FlsAlloc", "FlsGetValue", "FlsSetValue", "FlsFree",
 })
 NATIVE_ALIASES = {("kernel32.dll", key[1]): key
-                  for key in WIN32_SYMBOLS + TIME_SYMBOLS + FILE_SYMBOLS + MODULE_SYMBOLS + SYNC_SYMBOLS + CONDITION_SYMBOLS + SRW_SYMBOLS + PROCESSOR_SYMBOLS + EXCEPTION_STARTUP_SYMBOLS
+                  for key in WIN32_SYMBOLS + TIME_SYMBOLS + FILE_SYMBOLS + MODULE_SYMBOLS + SYNC_SYMBOLS + CONDITION_SYMBOLS + SRW_SYMBOLS + PROCESSOR_SYMBOLS + EXCEPTION_STARTUP_SYMBOLS + FLS_SYMBOLS
                   + (CURRENT_PROCESS_SYMBOL, UNWIND_LOOKUP, UNWIND_PC, UNWIND_CAPTURE) if key[1] in _KERNEL32_EXPORTS}
 
 
 KNOWN_NATIVE_IMPORTS = frozenset(
-    WIN32_SYMBOLS + FILE_SYMBOLS + THREAD_SYMBOLS + TIME_SYMBOLS + XMEM_SYMBOLS
-    + VMEM_SYMBOLS + PHYSICAL_SYMBOLS + CRT_SYMBOLS + CRT_EXIT_SYMBOLS + CRT_PROCESS_EXIT + CRT_MATH_SYMBOLS + CRT_TRIG_SYMBOLS + CRT_LOG_REMAINDER_SYMBOLS + CRT_CTYPE_SYMBOLS + CRT_STRING_SYMBOLS + MODULE_SYMBOLS + SYNC_SYMBOLS + CONDITION_SYMBOLS + SRW_SYMBOLS + PROCESSOR_SYMBOLS + EXCEPTION_STARTUP_SYMBOLS + POINTER_SYMBOLS + CALENDAR_SYMBOLS + WIN32_CLOCK_SYMBOLS + PROCESS_SYMBOLS + (VMEM_QUERY_SYMBOL, CURRENT_PROCESS_SYMBOL, UNWIND_LOOKUP, UNWIND_PC, UNWIND_CAPTURE, WINMAIN_COMMAND_LINE)
+    WIN32_SYMBOLS + FILE_SYMBOLS + THREAD_SYMBOLS + FLS_SYMBOLS + TIME_SYMBOLS + XMEM_SYMBOLS
+    + VMEM_SYMBOLS + PHYSICAL_SYMBOLS + CRT_SYMBOLS + CRT_EXIT_SYMBOLS + CRT_PROCESS_EXIT + CRT_MATH_SYMBOLS + CRT_TRIG_SYMBOLS + CRT_LOG_REMAINDER_SYMBOLS + CRT_CTYPE_SYMBOLS + CRT_STRING_SYMBOLS + CRT_NARROW_STRING_SYMBOLS + CRT_DECOMPOSE_SYMBOLS + CRT_INTEGER_SYMBOLS + (CRT_STRNCAT,) + MODULE_SYMBOLS + SYNC_SYMBOLS + CONDITION_SYMBOLS + SRW_SYMBOLS + PROCESSOR_SYMBOLS + EXCEPTION_STARTUP_SYMBOLS + POINTER_SYMBOLS + CALENDAR_SYMBOLS + WIN32_CLOCK_SYMBOLS + PROCESS_SYMBOLS + (VMEM_QUERY_SYMBOL, CURRENT_PROCESS_SYMBOL, UNWIND_LOOKUP, UNWIND_PC, UNWIND_CAPTURE, WINMAIN_COMMAND_LINE)
 ) | NATIVE_ALIASES.keys()
 FIXTURE_ONLY_IMPORTS = frozenset({("xcrdapi.dll", "DStorageGetFactory")})
 
@@ -209,13 +230,13 @@ def win32_bindings(lookup, *, files=False, thread=False, xmem=False, vmem=False,
     if files:
         groups.append((7, FILE_SYMBOLS))
     if thread:
-        groups.append((12, THREAD_SYMBOLS))
+        groups.extend(((12, THREAD_SYMBOLS), (174, FLS_SYMBOLS)))
     if xmem:
         groups.extend(((22, XMEM_SYMBOLS), (26, PHYSICAL_SYMBOLS)))
     if vmem:
         groups.extend(((24, VMEM_SYMBOLS), (28, (VMEM_QUERY_SYMBOL,))))
     if crt:
-        groups.extend(((30, CRT_SYMBOLS), (41, CRT_MATH_SYMBOLS), (57, PROCESS_SYMBOLS), (64, CRT_CTYPE_SYMBOLS), (84, CRT_EXIT_SYMBOLS), (128, CRT_TRIG_SYMBOLS), (143, CRT_LOG_REMAINDER_SYMBOLS), (157, CRT_PROCESS_EXIT), (161, CRT_STRING_SYMBOLS), (171, (WINMAIN_COMMAND_LINE,))))
+        groups.extend(((30, CRT_SYMBOLS), (41, CRT_MATH_SYMBOLS), (57, PROCESS_SYMBOLS), (64, CRT_CTYPE_SYMBOLS), (84, CRT_EXIT_SYMBOLS), (128, CRT_TRIG_SYMBOLS), (143, CRT_LOG_REMAINDER_SYMBOLS), (157, CRT_PROCESS_EXIT), (161, CRT_STRING_SYMBOLS), (171, (WINMAIN_COMMAND_LINE,)), (178, CRT_NARROW_STRING_SYMBOLS), (183, CRT_DECOMPOSE_SYMBOLS), (187, (CRT_STRNCAT,)), (188, CRT_INTEGER_SYMBOLS)))
     if unwind:
         groups.extend(((37, (UNWIND_LOOKUP,)), (119, (UNWIND_PC,)), (172, (UNWIND_CAPTURE,))))
     if unwind_snapshot:

@@ -2,6 +2,7 @@
 #![cfg(target_arch = "x86_64")]
 
 mod native_crt;
+mod native_convert;
 mod native_ctype;
 mod native_files;
 mod native_host;
@@ -24,6 +25,47 @@ type TlsCallback = extern "win64" fn(&FixtureModule, u32, usize);
 type GuestEntry = extern "win64" fn(&FixtureModule) -> u32;
 
 const PROCESS_ATTACH: u32 = 1;
+
+/// The caller must supply the sealed, reviewed process-attach callback only.
+#[no_mangle]
+pub unsafe extern "C" fn riko_probe_title_process_attach(address: usize) -> u32 {
+    if address == 0 { return 0x8007_0057; }
+    let callback: unsafe extern "win64" fn(usize, u32, usize) = unsafe { std::mem::transmute(address) };
+    // A compact probe has no guest image base. The reviewed branch never reads RCX.
+    unsafe { callback(0, PROCESS_ATTACH, 0) };
+    0
+}
+
+/// The caller must supply the sealed, reviewed slot-zero TLS leaf and template.
+#[cfg(target_os = "linux")]
+#[no_mangle]
+pub unsafe extern "C" fn riko_probe_title_tls_leaf(
+    address: usize,
+    template: *const u8,
+    size: usize,
+    alignment: usize,
+) -> u32 {
+    const MARKER: usize = 0x468;
+    const EXPECTED: u32 = 0xc12f_4488;
+    if address == 0 || size < MARKER + 4 {
+        return 0x8007_0057;
+    }
+    let leaf: unsafe extern "win64" fn() = unsafe { std::mem::transmute(address) };
+    let inputs = [native_static_tls::TlsInput { template, size, slot: 0, alignment }];
+    unsafe {
+        native_static_tls::execute(&inputs, || {
+            let vector: *const *mut u8;
+            std::arch::asm!("mov {}, gs:[0x58]", out(reg) vector, options(readonly, nostack, preserves_flags));
+            let marker = vector.read().add(MARKER).cast::<u32>();
+            if marker.read_unaligned() != EXPECTED {
+                return 0x8007_0057;
+            }
+            leaf();
+            if marker.read_unaligned() == 0 { 0 } else { 0x8000_4005 }
+        })
+    }
+}
+
 const TLS_FIRST: u32 = 1;
 const TLS_SECOND: u32 = 2;
 const CHECK_ARGS: u32 = 3;
@@ -33,6 +75,7 @@ struct FixtureModule {
     dispatch: HostDispatch,
     import: GuestImport,
     request: [u8; 0x48],
+    cancel_decoy: bool,
 }
 
 extern "win64" fn forward(
@@ -88,11 +131,20 @@ extern "win64" fn entry(module: &FixtureModule) -> u32 {
     if status != 0 {
         return status;
     }
-    native_storage::round_trip(module.dispatch, &module.request)
+    native_storage::round_trip(module.dispatch, &module.request, module.cancel_decoy)
 }
 
 #[no_mangle]
 pub extern "C" fn riko_run_fixture(dispatch: HostDispatch, request: Option<&[u8; 0x48]>) -> u32 {
+    run_fixture(dispatch, request, false)
+}
+
+#[no_mangle]
+pub extern "C" fn riko_run_cancel_fixture(dispatch: HostDispatch, request: Option<&[u8; 0x48]>) -> u32 {
+    run_fixture(dispatch, request, true)
+}
+
+fn run_fixture(dispatch: HostDispatch, request: Option<&[u8; 0x48]>, cancel_decoy: bool) -> u32 {
     let Some(request) = request else {
         return 0x8007_0057;
     };
@@ -102,6 +154,7 @@ pub extern "C" fn riko_run_fixture(dispatch: HostDispatch, request: Option<&[u8;
         dispatch,
         import,
         request: *request,
+        cancel_decoy,
     };
     let callbacks: [TlsCallback; 2] = [tls_first, tls_second];
     for callback in callbacks {
@@ -166,10 +219,11 @@ pub extern "C" fn riko_win32_export(id: u32) -> usize {
         30..=36 | 84..=86 | 157..=158 => native_crt::address(id),
         37 | 119 | 172..=173 => native_unwind::address(id),
         38..=40 => native_modules::address(id),
-        41..=54 | 128..=151 => native_math::address(id),
+        41..=54 | 128..=151 | 183..=186 => native_math::address(id),
         57..=63 | 171 => native_process::address(id),
         64..=72 => native_ctype::address(id),
-        161..=170 => native_strings::address(id),
+        161..=170 | 178..=182 | 187 => native_strings::address(id),
+        188..=196 => native_convert::address(id),
         73..=83 | 111..=118 => native_sync::address(id),
         _ => native_thread::address(id),
     }
@@ -323,6 +377,7 @@ pub unsafe extern "C" fn riko_start_chain_fixture(
                                     for loaded in modules[..=index].iter().rev() {
                                         unsafe { loaded.notify(0, 0) };
                                     }
+                                    native_thread::drain_fls();
                                     return 0x8007_045a; // ERROR_DLL_INIT_FAILED
                                 }
                             }
@@ -334,6 +389,7 @@ pub unsafe extern "C" fn riko_start_chain_fixture(
                             for module in modules.iter().rev() {
                                 unsafe { module.notify(0, reserved) };
                             }
+                            native_thread::drain_fls();
                             result
                         })
                     })
@@ -646,7 +702,9 @@ pub unsafe extern "C" fn riko_start_unwind_fixture(
     let Some(table) = base.checked_add(table_rva) else {
         return 0x8007_0057;
     };
-    unsafe {
+    let ceiling: usize;
+    unsafe { std::arch::asm!("mov {}, rsp", out(reg) ceiling, options(nomem, nostack, preserves_flags)) };
+    native_unwind::with_stack_boundary(ceiling, || unsafe {
         native_unwind::with_tables(&[(base, image_size, table, count)], || {
             let no_callbacks = [];
             riko_start_mapped_fixture(
@@ -659,7 +717,14 @@ pub unsafe extern "C" fn riko_start_unwind_fixture(
                 writable_size,
             )
         })
-    }
+    })
+}
+
+/// # Safety
+/// See native_unwind::copy_stack. Only the controlled unwind host may call this.
+#[no_mangle]
+pub unsafe extern "C" fn riko_copy_unwind_stack_fixture(rsp: usize, out: *mut u8, len: usize) -> u32 {
+    unsafe { native_unwind::copy_stack(rsp, out, len) }
 }
 
 /// # Safety

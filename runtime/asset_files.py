@@ -1,6 +1,6 @@
 """Read-only host asset handles for the guest Win32 file ABI."""
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import stat
@@ -18,6 +18,8 @@ class InvalidAssetHandle(ValueError):
 class _OpenAsset:
     stream: BinaryIO
     handles: int = 1
+    readers: int = 0
+    io_lock: Lock = field(default_factory=Lock)
 
 
 @dataclass
@@ -37,8 +39,12 @@ class OpenAssetSource:
         if not 0 <= size <= MAX_REQUEST:
             raise ValueError("Asset read exceeds the host limit")
         try:
-            with self._assets._cursor(self._handle) as cursor:
-                return read_file_at(cursor.asset.stream, offset, size)
+            with self._assets._read_lease(self._handle) as asset:
+                if hasattr(os, "pread"):
+                    return read_file_at(asset.stream, offset, size)
+                # The fallback moves the stream's physical cursor.
+                with asset.io_lock:
+                    return read_file_at(asset.stream, offset, size)
         except InvalidAssetHandle as exc:
             raise OSError("Storage source handle was closed") from exc
 
@@ -53,6 +59,7 @@ class AssetFiles:
             raise ValueError("Expected a positive asset handle limit")
         self.max_handles = max_handles
         self._files = {}
+        self._open_streams = 0
         self._next_handle = 4
         self._lock = Lock()
 
@@ -102,7 +109,7 @@ class AssetFiles:
     def open(self, guest_path):
         components = self._segments(guest_path)
         with self._lock:
-            if len(self._files) >= self.max_handles:
+            if len(self._files) >= self.max_handles or self._open_streams >= self.max_handles:
                 raise OSError("Asset handle limit reached")
             fd = self._open_fd(components)
             try:
@@ -112,7 +119,9 @@ class AssetFiles:
             except BaseException:
                 os.close(fd)
                 raise
-            return self._register(_OpenAsset(stream))
+            handle = self._register(_OpenAsset(stream))
+            self._open_streams += 1
+            return handle
 
     def _register(self, asset):
         handle = self._next_handle
@@ -127,6 +136,25 @@ class AssetFiles:
             if cursor is None:
                 raise InvalidAssetHandle("Invalid asset handle")
             yield cursor
+
+    @contextmanager
+    def _read_lease(self, handle):
+        with self._cursor(handle) as cursor:
+            asset = cursor.asset
+            asset.readers += 1
+        try:
+            yield asset
+        finally:
+            with self._lock:
+                asset.readers -= 1
+                self._close_unused(asset)
+
+    def _close_unused(self, asset):
+        if not asset.handles and not asset.readers:
+            try:
+                asset.stream.close()
+            finally:
+                self._open_streams -= 1
 
     def duplicate(self, handle):
         """Open a new logical reader of the exact file, even if its path changed."""
@@ -150,8 +178,9 @@ class AssetFiles:
             raise ValueError("Asset read exceeds the host limit")
         with self._cursor(handle) as cursor:
             stream = cursor.asset.stream
-            stream.seek(cursor.offset)
-            data = stream.read(size)
+            with cursor.asset.io_lock:
+                stream.seek(cursor.offset)
+                data = stream.read(size)
             cursor.offset += len(data)
             return data
 
@@ -172,5 +201,4 @@ class AssetFiles:
         with self._cursor(handle) as cursor:
             del self._files[handle]
             cursor.asset.handles -= 1
-            if not cursor.asset.handles:
-                cursor.asset.stream.close()
+            self._close_unused(cursor.asset)

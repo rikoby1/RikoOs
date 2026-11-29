@@ -28,6 +28,7 @@ class Completion:
 
 @dataclass(frozen=True)
 class PreparedRead:
+    tag: int
     source_handle: int
     source: Path | ReadAtSource
     offset: int
@@ -57,6 +58,15 @@ class StorageQueue:
             raise ValueError("Scarlett storage request must be 0x48 bytes")
         self.commands.append(self._prepare(REQUEST.unpack(record)))
 
+    def cancel_requests_with_tag(self, mask, value):
+        """Retire matching prepared reads that have not begun execution."""
+        if any(type(item) is not int or not 0 <= item < 1 << 64 for item in (mask, value)):
+            raise ValueError("Expected unsigned 64-bit cancellation mask and value")
+        before = len(self.commands)
+        self.commands = deque(command for command in self.commands
+                              if not (isinstance(command, PreparedRead) and command.tag & mask == value))
+        return before - len(self.commands)
+
     def enqueue_status(self):
         self._check_capacity()
         status = Completion()
@@ -79,7 +89,7 @@ class StorageQueue:
                     self.first_error = result
 
     def _prepare(self, request):
-        options, destination, page_offset, capacity, source, offset, size, intermediate, _, _ = request
+        options, destination, page_offset, capacity, source, offset, size, intermediate, tag, _ = request
         to_pages = bool(options & PAGE_DESTINATION)
         compressed = bool(options & ZLIB)
         if options & ~(ZLIB | PAGE_DESTINATION) or (page_offset and not to_pages) or intermediate:
@@ -116,7 +126,7 @@ class StorageQueue:
                     raise ValueError("Flat storage destination changed before completion")
                 view[:len(data)] = data
 
-        return PreparedRead(source, bound_source, offset, size, decoded_size,
+        return PreparedRead(tag, source, bound_source, offset, size, decoded_size,
                             "zlib" if compressed else "raw", write)
 
     def _read(self, request):
@@ -126,6 +136,8 @@ class StorageQueue:
             decoded = read_request(request.source, request.offset, request.size, request.decoded_size, request.codec)
         except StreamError as exc:
             return E_INVALIDDATA, str(exc)
+        except MemoryError as exc:
+            return E_OUTOFMEMORY, str(exc)
         try:
             if self.sources.get(request.source_handle) is not request.source:
                 raise ValueError("Storage source changed before completion")

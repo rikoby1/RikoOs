@@ -206,7 +206,7 @@ extern "win64" fn initialize_onexit_table(table: usize) -> i32 {
     })
 }
 
-fn owned_callback(callback: usize) -> bool {
+pub(super) fn owned_callback(callback: usize) -> bool {
     IMAGES.with(|images| {
         images
             .borrow()

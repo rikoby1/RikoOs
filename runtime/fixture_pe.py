@@ -230,7 +230,7 @@ def _thread_entry(emit, relative, call):
 STORAGE_FACTORY_IMPORT = ("xcrdapi.dll", "DStorageGetFactory")
 
 
-def make_storage_fixture(physical_imports=()):
+def make_storage_fixture(physical_imports=(), *, explicit_close=False):
     path = "D:\\fixture.bin\0".encode("utf-16-le")
     factory_x2 = bytes.fromhex("119d95625fd48448a0a3f7862ea243ae")
     iunknown = bytes.fromhex("0000000000000000c000000000000046")
@@ -239,13 +239,13 @@ def make_storage_fixture(physical_imports=()):
     status_x = bytes.fromhex("52d766cd8627f7449070e2a6fdad3f1b")
     identifiers = factory_x2 + bytes(16) + factory_x2 + iunknown + file_x + queue_x1 + status_x
     def build(emit, relative, call):
-        _storage_entry(emit, relative, call, physical=bool(physical_imports))
+        _storage_entry(emit, relative, call, physical=bool(physical_imports), explicit_close=explicit_close)
 
     return _make_extended_fixture((STORAGE_FACTORY_IMPORT, *physical_imports),
                                   path.ljust(0x40, b"\0") + identifiers, build, text_size=0x400)
 
 
-def _storage_entry(emit, relative, call, *, physical):
+def _storage_entry(emit, relative, call, *, physical, explicit_close):
     emit("48 83 ec 28")
     if physical:
         # Reject an overlapping output list before reserving two pages.
@@ -334,14 +334,23 @@ def _storage_entry(emit, relative, call, *, physical):
     relative("48 8b 0d", 0x2360)
     relative("48 8d 15", 0x23a0)
     emit("48 8b 01 ff 50 18")  # EnqueueRequest.
-    relative("48 8b 0d", 0x2358)
-    emit("48 8b 01 ff 50 10")  # Release the caller's file reference.
-    relative("89 05", 0x2370)
+    if not explicit_close:
+        relative("48 8b 0d", 0x2358)
+        emit("48 8b 01 ff 50 10")  # Release the caller's file reference.
+        relative("89 05", 0x2370)
     relative("48 8b 0d", 0x2360)
     relative("48 8b 15", 0x2368)
     emit("45 31 c0 48 8b 01 ff 50 20")  # EnqueueStatus.
-    relative("48 8b 0d", 0x2360)
-    emit("48 8b 01 ff 50 30")  # Submit.
+    if explicit_close:
+        for _ in range(2):
+            relative("48 8b 0d", 0x2358)
+            emit("48 8b 01 ff 50 18")  # File.Close must complete pending work.
+        relative("48 8b 0d", 0x2358)
+        emit("48 8b 01 ff 50 10")
+        relative("89 05", 0x2370)
+    else:
+        relative("48 8b 0d", 0x2360)
+        emit("48 8b 01 ff 50 30")  # Submit.
     relative("48 8b 0d", 0x2368)
     emit("31 d2 48 8b 01 ff 50 20")  # Status HRESULT.
     if physical:
@@ -393,6 +402,36 @@ def make_processor_fixture(imports):
             emit("b9 " + struct.pack("<I", feature).hex(" "))
             call("IsProcessorFeaturePresent")
             relative("89 05", rva)
+        emit("31 c0 48 83 c4 28 c3")
+
+    return _make_extended_fixture(imports, b"", entry)
+
+
+def make_string_fixture(imports):
+    def entry(emit, relative, call):
+        emit("48 83 ec 28")
+        for index, (name, left, right, count) in enumerate((
+            ("memchr", 0x2300, 0x1ff, 3),
+            ("memcmp", 0x2300, 0x2308, 2),
+            ("wcsrchr", 0x2310, 0xd800, 0),
+            ("strcmp", 0x2300, 0x2308, 0),
+            ("strlen", 0x2300, 0, 0),
+            ("strncmp", 0x2300, 0x2308, 1),
+            ("wcscmp", 0x2310, 0x2320, 0),
+            ("wcslen", 0x2310, 0, 0),
+            ("wcsncpy", 0x2330, 0x2310, 6),
+            ("wcsnlen", 0x2310, 2, 0),
+            ("wcsrchr", 0x2310, 0, 0),
+            ("wcsncpy", 0x2340, 0x2310, 2),
+        )):
+            relative("48 8d 0d", left)
+            if right >= 0x2300 and name != "wcsrchr":
+                relative("48 8d 15", right)
+            else:
+                emit("ba " + struct.pack("<I", right).hex(" "))
+            emit("41 b8 " + struct.pack("<I", count).hex(" "))
+            call(name)
+            relative("48 89 05", 0x2380 + index * 8)
         emit("31 c0 48 83 c4 28 c3")
 
     return _make_extended_fixture(imports, b"", entry)
@@ -613,6 +652,29 @@ def make_unwind_fixture(imports, *, unsorted=False):
     return bytes(data)
 
 
+def make_exception_startup_fixture(imports):
+    def entry(emit, relative, call):
+        emit("48 83 ec 28")
+        emit("48 89 e0")
+        relative("48 89 05", 0x2340)
+        relative("48 8d 0d", 0x2348)
+        relative("48 8d 15", 0x2350)
+        call("GetCurrentThreadStackLimits")
+        for callback, result in ((0x1100, 0x2358), (0x1110, 0x2360), (None, 0x2368), (None, 0x2370)):
+            if callback is None:
+                emit("31 c9")
+            else:
+                relative("48 8d 0d", callback)
+            call("SetUnhandledExceptionFilter")
+            relative("48 89 05", result)
+        emit("31 c0 48 83 c4 28 c3")
+
+    data = bytearray(_make_extended_fixture(imports, b"", entry))
+    for offset in (0x300, 0x310):
+        data[offset:offset + 3] = bytes.fromhex("31 c0 c3")
+    return bytes(data)
+
+
 def make_process_exit_fixture(imports):
     def entry(emit, relative, call):
         emit("48 83 ec 28 b9 25 00 00 00")
@@ -814,6 +876,7 @@ def make_process_fixture(imports):
 def _process_entry(emit, relative, call):
     emit("48 83 ec 28")
     call("GetCommandLineA")
+    relative("48 89 05", 0x2378)
     emit("48 8b 00")
     relative("48 89 05", 0x2340)
     emit("b9 01 00 00 00")
@@ -837,6 +900,11 @@ def _process_entry(emit, relative, call):
     relative("89 05", 0x2370)
     relative("48 8d 0d", 0x2374)
     call("_get_errno")
+    relative("89 05", 0x2380)
+    call("_get_narrow_winmain_command_line")
+    relative("48 2b 05", 0x2378)  # Return the pointer offset within the guest command line.
+    relative("48 89 05", 0x2378)
+    relative("8b 05", 0x2380)
     emit("48 83 c4 28 c3")
 
 

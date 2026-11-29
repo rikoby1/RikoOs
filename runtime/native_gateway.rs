@@ -9,6 +9,7 @@ mod native_math;
 mod native_modules;
 mod native_process;
 mod native_static_tls;
+mod native_strings;
 mod native_storage;
 mod native_sync;
 mod native_thread;
@@ -158,7 +159,7 @@ pub extern "C" fn riko_fixture_import() -> usize {
 #[no_mangle]
 pub extern "C" fn riko_win32_export(id: u32) -> usize {
     match id {
-        1..=6 | 19..=21 | 29 | 55..=56 | 120..=124 | 152..=156 => native_win32::address(id),
+        1..=6 | 19..=21 | 29 | 55..=56 | 120..=124 | 152..=156 | 159..=160 => native_win32::address(id),
         7..=11 => native_files::address(id),
         24..=25 | 28 => native_vmem::address(id),
         26..=27 => native_xmem::address(id),
@@ -166,8 +167,9 @@ pub extern "C" fn riko_win32_export(id: u32) -> usize {
         37 | 119 => native_unwind::address(id),
         38..=40 => native_modules::address(id),
         41..=54 | 128..=151 => native_math::address(id),
-        57..=63 => native_process::address(id),
+        57..=63 | 171 => native_process::address(id),
         64..=72 => native_ctype::address(id),
+        161..=170 => native_strings::address(id),
         73..=83 | 111..=118 => native_sync::address(id),
         _ => native_thread::address(id),
     }

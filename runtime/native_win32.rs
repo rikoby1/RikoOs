@@ -447,6 +447,73 @@ extern "win64" fn difftime64(end: i64, start: i64) -> f64 {
     (i128::from(end) - i128::from(start)) as f64
 }
 
+#[cfg(windows)]
+fn host_stack_limits() -> Option<(usize, usize)> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThreadStackLimits(low: *mut usize, high: *mut usize);
+    }
+    let (mut low, mut high) = (0, 0);
+    unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
+    (low < high).then_some((low, high))
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn host_stack_limits() -> Option<(usize, usize)> {
+    // glibc's AMD64 pthread_attr_t has 56 bytes with size_t alignment.
+    #[repr(C, align(8))]
+    struct ThreadAttributes([u8; 56]);
+    extern "C" {
+        fn pthread_self() -> usize;
+        fn pthread_getattr_np(thread: usize, attr: *mut ThreadAttributes) -> i32;
+        fn pthread_attr_getstack(
+            attr: *const ThreadAttributes,
+            low: *mut usize,
+            size: *mut usize,
+        ) -> i32;
+        fn pthread_attr_destroy(attr: *mut ThreadAttributes) -> i32;
+    }
+    let mut attributes = std::mem::MaybeUninit::<ThreadAttributes>::uninit();
+    let attr = attributes.as_mut_ptr();
+    if unsafe { pthread_getattr_np(pthread_self(), attr) } != 0 {
+        return None;
+    }
+    let (mut low, mut length) = (0usize, 0usize);
+    let result = unsafe { pthread_attr_getstack(attr, &mut low, &mut length) };
+    unsafe { pthread_attr_destroy(attr) };
+    if result != 0 || length == 0 {
+        return None;
+    }
+    Some((low, low.checked_add(length)?))
+}
+
+#[cfg(all(target_os = "linux", not(target_env = "gnu")))]
+fn host_stack_limits() -> Option<(usize, usize)> {
+    None
+}
+
+extern "win64" fn get_stack_limits(low: usize, high: usize) {
+    if !writable(low, 8) || !writable(high, 8) || low.abs_diff(high) < 8 {
+        set_last_error(998);
+        return;
+    }
+    let Some((start, end)) = host_stack_limits() else {
+        set_last_error(50);
+        return;
+    };
+    unsafe {
+        std::ptr::write_unaligned(low as *mut usize, start);
+        std::ptr::write_unaligned(high as *mut usize, end);
+    }
+}
+
+extern "win64" fn set_unhandled_filter(callback: usize) -> usize {
+    super::native_sync::replace_unhandled_filter(callback).unwrap_or_else(|| {
+        set_last_error(50);
+        0
+    })
+}
+
 extern "win64" fn sleep(milliseconds: u32) {
     match milliseconds {
         0 => std::thread::yield_now(),
@@ -481,6 +548,8 @@ pub fn address(id: u32) -> usize {
         154 => system_to_filetime as extern "win64" fn(usize, usize) -> i32 as usize,
         155 => time64 as extern "win64" fn(usize) -> i64 as usize,
         156 => difftime64 as extern "win64" fn(i64, i64) -> f64 as usize,
+        159 => get_stack_limits as extern "win64" fn(usize, usize) as usize,
+        160 => set_unhandled_filter as extern "win64" fn(usize) -> usize as usize,
         _ => 0,
     }
 }

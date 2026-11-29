@@ -22,11 +22,11 @@ from runtime.pages import PAGE_SIZE, PageMemory
 from runtime.xmem import PhysicalCalls
 from runtime.asset_files import AssetFiles
 from runtime.file_calls import ERROR_INVALID_HANDLE, ERROR_NOT_SUPPORTED, INVALID_HANDLE, FileCalls
-from runtime.fixture_pe import (STORAGE_FACTORY_IMPORT, make_calendar_fixture, make_condition_fixture, make_critical_section_fixture, make_crt_exit_fixture, make_crt_fixture, make_ctype_fixture, make_export_library, make_file_fixture, make_fixture, make_initialized_library, make_language_handler_fixture,
+from runtime.fixture_pe import (STORAGE_FACTORY_IMPORT, make_calendar_fixture, make_condition_fixture, make_critical_section_fixture, make_crt_exit_fixture, make_crt_fixture, make_ctype_fixture, make_string_fixture, make_exception_startup_fixture, make_export_library, make_file_fixture, make_fixture, make_initialized_library, make_language_handler_fixture,
                                 make_math_fixture, make_module_lookup_fixture, make_module_unwind_fixture, make_pointer_fixture, make_process_exit_fixture, make_process_fixture, make_process_library, make_processor_fixture, make_srw_fixture, make_static_tls_fixture, make_storage_fixture, make_thread_fixture,
                                 make_unwind_fixture, make_virtual_memory_fixture)
 from runtime.guest import install_tls, patch_image, resolve_imports
-from runtime.native_exports import (CALENDAR_SYMBOLS, CONDITION_SYMBOLS, CRT_CTYPE_SYMBOLS, CRT_EXIT_SYMBOLS, CRT_LOG_REMAINDER_SYMBOLS, CRT_MATH_SYMBOLS, CRT_PROCESS_EXIT, CRT_SYMBOLS, CRT_TRIG_SYMBOLS, CURRENT_PROCESS_SYMBOL, FILE_SYMBOLS, MODULE_SYMBOLS, POINTER_SYMBOLS, PROCESSOR_SYMBOLS, PROCESS_SYMBOLS, SRW_SYMBOLS, SYNC_SYMBOLS, PHYSICAL_SYMBOLS,
+from runtime.native_exports import (CALENDAR_SYMBOLS, CONDITION_SYMBOLS, CRT_CTYPE_SYMBOLS, CRT_STRING_SYMBOLS, CRT_EXIT_SYMBOLS, CRT_LOG_REMAINDER_SYMBOLS, CRT_MATH_SYMBOLS, CRT_PROCESS_EXIT, CRT_SYMBOLS, CRT_TRIG_SYMBOLS, CURRENT_PROCESS_SYMBOL, EXCEPTION_STARTUP_SYMBOLS, FILE_SYMBOLS, MODULE_SYMBOLS, POINTER_SYMBOLS, PROCESSOR_SYMBOLS, PROCESS_SYMBOLS, WINMAIN_COMMAND_LINE, SRW_SYMBOLS, SYNC_SYMBOLS, PHYSICAL_SYMBOLS,
                                     THREAD_SYMBOLS, TIME_SYMBOLS, UNWIND_LOOKUP, UNWIND_PC, VMEM_QUERY_SYMBOL, VMEM_SYMBOLS,
                                     WIN32_CLOCK_SYMBOLS, WIN32_SYMBOLS, XMEM_SYMBOLS, win32_bindings)
 from runtime.native_image import EXECUTE, READ, WRITE, check_code_targets, load_fixture, page_permissions
@@ -408,11 +408,14 @@ class NativeGateway(unittest.TestCase):
     def test_mapped_pe_reserves_and_streams_across_xmem_pages(self):
         self.run_mapped_storage(physical=True)
 
-    def run_mapped_storage(self, *, physical=False):
+    def test_mapped_storage_close_drains_pending_requests_before_closing(self):
+        self.run_mapped_storage(explicit_close=True)
+
+    def run_mapped_storage(self, *, physical=False, explicit_close=False):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             fixture = root / "storage-test.exe"
-            fixture.write_bytes(make_storage_fixture(PHYSICAL_SYMBOLS if physical else ()))
+            fixture.write_bytes(make_storage_fixture(PHYSICAL_SYMBOLS if physical else (), explicit_close=explicit_close))
             asset = root / "fixture.bin"
             asset.write_bytes(b"read only")
             assets = AssetFiles(root)
@@ -529,7 +532,7 @@ class NativeGateway(unittest.TestCase):
                     self.assertEqual(struct.unpack("<III", ctypes.string_at(base + 0x2288, 12)),
                                      (0x80004002,) * 3)
                     self.assertTrue(factory and file)
-                    self.assertEqual(ctypes.c_uint32.from_address(base + 0x2370).value, 1)
+                    self.assertEqual(ctypes.c_uint32.from_address(base + 0x2370).value, 0 if explicit_close else 1)
                     if physical:
                         self.assertEqual(struct.unpack_from("<II", rw, 0x308), (0, 1))
                         self.assertEqual(struct.unpack_from("<II", rw, 0x320), (1, 0))
@@ -757,6 +760,32 @@ class NativeGateway(unittest.TestCase):
                 self.assertLessEqual(returned, int(time.time()))
                 self.assertEqual(difference, -float((1 << 63) - 1))
 
+    def test_mapped_crt_byte_and_utf16_strings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "strings.exe"
+            path.write_bytes(make_string_fixture(CRT_STRING_SYMBOLS))
+            image, mapped = map_image(path)
+            mapped[0x2300:0x230b] = b"a\xff\0" + bytes(5) + b"a~\0"
+            struct.pack_into("<4H", mapped, 0x2310, 0xd800, 0x03a9, 0xd800, 0)
+            struct.pack_into("<2H", mapped, 0x2320, 0x0100, 0)
+            struct.pack_into("<8H", mapped, 0x2330, *([0xffff] * 8))
+            struct.pack_into("<3H", mapped, 0x2340, 0xffff, 0xffff, 0xffff)
+            exports = win32_bindings(self.library.riko_win32_export, crt=True)
+            bindings = resolve_imports(image.imports, exports)
+            check_code_targets(image, image.entry)
+            callbacks = (ctypes.c_size_t * 0)()
+            with load_fixture(image, mapped, lambda base: patch_image(mapped, image, base, bindings)) as base:
+                self.assertEqual(self.library.riko_start_mapped_fixture(
+                    base, image.entry, callbacks, 0, FILE_HOST(), 0x2000, 0xa00,
+                ), 0)
+                values = struct.unpack("<12Q", ctypes.string_at(base + 0x2380, 96))
+                self.assertEqual(values, (base + 0x2301, 1, base + 0x2314, 1, 2, 0,
+                                          1, 3, base + 0x2330, 2, base + 0x2316, base + 0x2340))
+                self.assertEqual(struct.unpack("<8H", ctypes.string_at(base + 0x2330, 16)),
+                                 (0xd800, 0x03a9, 0xd800, 0, 0, 0, 0xffff, 0xffff))
+                self.assertEqual(struct.unpack("<3H", ctypes.string_at(base + 0x2340, 6)),
+                                 (0xd800, 0x03a9, 0xffff))
+
     def test_mapped_crt_pointer_encoding_roundtrips_null_and_function(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "pointer.exe"
@@ -825,6 +854,25 @@ class NativeGateway(unittest.TestCase):
             ), 0)
             self.assertEqual(struct.unpack("<6Q", ctypes.string_at(base + 0x2340, 48)),
                              (base, base, dll_base, dll_base, 0, 0))
+
+    def test_mapped_stack_limits_and_exception_filter_registration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "exception-startup.exe"
+            path.write_bytes(make_exception_startup_fixture(EXCEPTION_STARTUP_SYMBOLS))
+            image, mapped = map_image(path)
+            check_code_targets(image, image.entry, 0x1100, 0x1110)
+            exports = win32_bindings(self.library.riko_win32_export)
+            bindings = resolve_imports(image.imports, exports)
+            callbacks = (ctypes.c_size_t * 0)()
+            with load_fixture(image, mapped, lambda base: patch_image(mapped, image, base, bindings)) as base:
+                for _ in range(2):
+                    self.assertEqual(self.library.riko_start_mapped_fixture(
+                        base, image.entry, callbacks, 0, FILE_HOST(), 0x2000, 0xa00,
+                    ), 0)
+                    stack, low, high, *filters = struct.unpack("<7Q", ctypes.string_at(base + 0x2340, 56))
+                    self.assertLessEqual(low, stack)
+                    self.assertLess(stack, high)
+                    self.assertEqual(filters, [0, base + 0x1100, base + 0x1110, 0])
 
     def test_mapped_language_handler_receives_search_and_unwind_context(self):
         from runtime.amd64_unwind import resolve_unwind_chain
@@ -1104,7 +1152,7 @@ class NativeGateway(unittest.TestCase):
     def test_crt_startup_uses_explicit_command_line_argv_and_environment(self):
         with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
             path = Path(directory) / "process-test.exe"
-            path.write_bytes(make_process_fixture(PROCESS_SYMBOLS))
+            path.write_bytes(make_process_fixture((*PROCESS_SYMBOLS, WINMAIN_COMMAND_LINE)))
             image, mapped = map_image(path)
             exports = win32_bindings(self.library.riko_win32_export, crt=True)
             bindings = resolve_imports(image.imports, exports)
@@ -1136,6 +1184,19 @@ class NativeGateway(unittest.TestCase):
                 data = ctypes.string_at(base + 0x2340, 56)
                 actual = struct.unpack("<8sIIQ8sI4x8sII", data)
                 self.assertEqual(actual, (b"example.", 0, 2, 0, b"--local\0", 0, b"RIKO=one", 22, 22))
+                offset = ctypes.c_uint64.from_address(base + 0x2378)
+                self.assertEqual(offset.value, len(b"example.exe "))
+                for command, tail in (
+                    (b'"some path/example.exe" \t --local "a b"', b'--local "a b"'),
+                    (b'"some path"/example.exe\t--local', b"--local"),
+                    (b"example.exe   ", b""),
+                    (b'"unterminated path', b""),
+                ):
+                    line = ctypes.create_string_buffer(command)
+                    params.command_line, params.command_line_bytes = ctypes.addressof(line), len(command)
+                    self.assertEqual(self.library.riko_start_process_fixture(*launch, ctypes.byref(params)), S_OK)
+                    self.assertEqual(offset.value, len(command) - len(tail))
+                    self.assertEqual(command[offset.value:], tail)
                 params.argv_bytes -= 1  # Missing final NUL is rejected before guest entry.
                 self.assertEqual(self.library.riko_start_process_fixture(*launch, ctypes.byref(params)), E_INVALIDARG)
 

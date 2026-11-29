@@ -22,6 +22,7 @@ struct Synchronization {
     sections: HashMap<usize, Arc<Section>>,
     conditions: HashMap<usize, Arc<Condition>>,
     srw_locks: HashMap<usize, Arc<SrwLock>>,
+    unhandled_filter: usize,
 }
 
 #[derive(Default)]
@@ -88,6 +89,12 @@ pub fn scope<T>(run: impl FnOnce() -> T) -> T {
 
 fn registry() -> Option<Registry> {
     ACTIVE.with(|active| active.borrow().clone())
+}
+
+pub fn replace_unhandled_filter(callback: usize) -> Option<usize> {
+    let registry = registry()?;
+    let mut active = registry.lock().unwrap();
+    Some(std::mem::replace(&mut active.unhandled_filter, callback))
 }
 
 fn section(address: usize) -> Option<Arc<Section>> {

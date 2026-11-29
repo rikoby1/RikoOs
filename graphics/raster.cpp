@@ -56,6 +56,7 @@ struct Gpu {
     mutable std::array<VkDeviceSize, VK_MAX_MEMORY_HEAPS> live{};
     mutable std::array<VkDeviceSize, VK_MAX_MEMORY_HEAPS> peak{};
     bool hasBudget{};
+    bool hasPipelineLibrary{};
     VkDevice device{};
     VkQueue queue{};
     VkCommandPool pool{};
@@ -64,7 +65,7 @@ struct Gpu {
     Cleanup cleanup;
 
     explicit Gpu(VkPhysicalDevice physical, VkQueueFlagBits requiredQueue = VK_QUEUE_GRAPHICS_BIT,
-                 bool mesh = false)
+                 bool mesh = false, bool library = false)
         : physical(physical) {
         vkGetPhysicalDeviceProperties(physical, &props);
         vkGetPhysicalDeviceMemoryProperties(physical, &memory);
@@ -103,6 +104,25 @@ struct Gpu {
             di.enabledExtensionCount = 1;
             di.ppEnabledExtensionNames = &meshExtension;
             di.pNext = &meshFeatures;
+        }
+        const char* libraryExtensions[]{VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME,
+                                         VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME};
+        VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT libraryFeatures{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT};
+        if (library && std::all_of(std::begin(libraryExtensions), std::end(libraryExtensions), [&](const char* name) {
+            return std::any_of(extensions.begin(), extensions.end(), [&](const auto& ext) {
+                return std::strcmp(ext.extensionName, name) == 0;
+            });
+        })) {
+            VkPhysicalDeviceFeatures2 available{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+            available.pNext = &libraryFeatures;
+            vkGetPhysicalDeviceFeatures2(physical, &available);
+            if (libraryFeatures.graphicsPipelineLibrary) {
+                hasPipelineLibrary = true;
+                di.pNext = &libraryFeatures;
+                di.enabledExtensionCount = 2;
+                di.ppEnabledExtensionNames = libraryExtensions;
+            }
         }
         VK_TRY(vkCreateDevice(physical, &di, nullptr, &device));
         cleanup.calls.emplace_back([this]{ vkDestroyDevice(device, nullptr); });
@@ -487,7 +507,67 @@ struct TextureSet {
 };
 
 // Render a known triangle. Its diagonal misses all sample centres in this viewport.
-static size_t raster(Gpu& gpu, const std::filesystem::path& shaders, bool mesh = false) {
+// Link four independently created libraries. Use the same layout and render
+// pass for both shader-bearing parts and the final executable.
+static VkPipeline buildGraphicsPipeline(const Gpu& gpu, const VkGraphicsPipelineCreateInfo& complete,
+                                        Cleanup& cleanup) {
+    const auto create = [&](const VkGraphicsPipelineCreateInfo& info) {
+        VkPipeline pipeline{};
+        VK_TRY(vkCreateGraphicsPipelines(gpu.device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline));
+        cleanup.calls.emplace_back([device = gpu.device, pipeline]{ vkDestroyPipeline(device, pipeline, nullptr); });
+        return pipeline;
+    };
+    if (!gpu.hasPipelineLibrary) return create(complete);
+
+    VkGraphicsPipelineLibraryCreateInfoEXT library{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT};
+    const auto part = [&](VkGraphicsPipelineLibraryFlagsEXT subset) {
+        library.flags = subset;
+        VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+        info.pNext = &library;
+        info.flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
+        return info;
+    };
+    auto input = part(VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT);
+    input.pVertexInputState = complete.pVertexInputState;
+    input.pInputAssemblyState = complete.pInputAssemblyState;
+    const auto inputLibrary = create(input);
+
+    auto preraster = part(VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT);
+    preraster.layout = complete.layout;
+    preraster.renderPass = complete.renderPass;
+    preraster.stageCount = 1;
+    preraster.pStages = complete.pStages;
+    preraster.pViewportState = complete.pViewportState;
+    preraster.pRasterizationState = complete.pRasterizationState;
+    const auto prerasterLibrary = create(preraster);
+
+    auto fragment = part(VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT);
+    fragment.layout = complete.layout;
+    fragment.renderPass = complete.renderPass;
+    fragment.stageCount = 1;
+    fragment.pStages = complete.pStages + 1;
+    fragment.pDepthStencilState = complete.pDepthStencilState;
+    fragment.pMultisampleState = complete.pMultisampleState;
+    const auto fragmentLibrary = create(fragment);
+
+    auto output = part(VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT);
+    output.renderPass = complete.renderPass;
+    output.pMultisampleState = complete.pMultisampleState;
+    output.pColorBlendState = complete.pColorBlendState;
+    const auto outputLibrary = create(output);
+
+    const std::array parts{inputLibrary, prerasterLibrary, fragmentLibrary, outputLibrary};
+    VkPipelineLibraryCreateInfoKHR link{VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR};
+    link.libraryCount = static_cast<uint32_t>(parts.size());
+    link.pLibraries = parts.data();
+    VkGraphicsPipelineCreateInfo executable{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    executable.pNext = &link;
+    executable.layout = complete.layout;
+    executable.renderPass = complete.renderPass;
+    return create(executable);
+}
+
+static size_t raster(Gpu& gpu, const std::filesystem::path& shaders, bool mesh = false, bool vertexParams = false) {
     constexpr uint32_t w = 128, h = 96;
     VkDevice device = gpu.device;
     Image target(gpu,{w,h,1},VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
@@ -586,9 +666,7 @@ static size_t raster(Gpu& gpu, const std::filesystem::path& shaders, bool mesh =
     pi.pRasterizationState = &rs;
     pi.pMultisampleState = &ms;
     pi.pColorBlendState = &bs;
-    VkPipeline pipeline{};
-    VK_TRY(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pi, nullptr, &pipeline));
-    cleanup.calls.emplace_back([=]{ vkDestroyPipeline(device, pipeline, nullptr); });
+    const auto pipeline = buildGraphicsPipeline(gpu, pi, cleanup);
     Buffer readback(gpu,w*h*4,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
     const auto drawMesh = mesh ? reinterpret_cast<PFN_vkCmdDrawMeshTasksEXT>(
         vkGetDeviceProcAddr(device, "vkCmdDrawMeshTasksEXT")) : nullptr;
@@ -622,10 +700,127 @@ static size_t raster(Gpu& gpu, const std::filesystem::path& shaders, bool mesh =
     for (int y = 0; y < int(h); ++y) for (int x = 0; x < int(w); ++x) {
         const bool inside = x >= 16 && y >= 12 && (2*x+1-32)*72 + (2*y+1-24)*96 < 2*96*72;
         const uint8_t red = inside && ((x/8 + y/8) % 2) ? 255 : 0;
-        const std::array<uint8_t,4> expected{red, uint8_t(inside ? 255 : 0), uint8_t(inside ? 0 : 255), 255};
+        std::array<uint8_t,4> expected{red, uint8_t(inside ? 255 : 0), uint8_t(inside ? 0 : 255), 255};
+        if (vertexParams)
+            expected = {uint8_t(x < int(w / 2) ? 255 : 0), uint8_t(y >= int(h / 2) ? 255 : 0), 255, 255};
         mismatched += std::memcmp(expected.data(), pixels+4*(w*y+x), 4) != 0;
     }
     return mismatched;
+}
+
+// Serial upload tracking. The caller owns staging exclusively until the fence
+// completes and reports every CPU write with mark().
+class DirtyBufferPages {
+    static constexpr VkDeviceSize pageSize = 4096;
+    const VkDeviceSize size;
+    std::vector<bool> dirty;
+
+public:
+    explicit DirtyBufferPages(VkDeviceSize bytes)
+        : size(bytes), dirty(bytes / pageSize + (bytes % pageSize != 0)) {}
+
+    void mark(VkDeviceSize offset, VkDeviceSize bytes) {
+        if (offset > size || bytes > size - offset)
+            throw std::out_of_range("Dirty write exceeds staging buffer");
+        if (!bytes) return;
+        const auto first = offset / pageSize;
+        const auto last = (offset + bytes - 1) / pageSize;
+        std::fill(dirty.begin() + first, dirty.begin() + last + 1, true);
+    }
+
+    struct Transfer { VkDeviceSize bytes; size_t regions; };
+
+    Transfer upload(Gpu& gpu, const Buffer& staging, const Buffer& destination) {
+        if (!staging.mapping || size != staging.size || size != destination.size)
+            throw std::invalid_argument("Dirty upload size differs from buffer size");
+        std::vector<VkBufferCopy> regions;
+        VkDeviceSize copied = 0;
+        for (size_t first = 0; first < dirty.size();) {
+            if (!dirty[first]) {
+                ++first;
+                continue;
+            }
+            const auto next = std::find(dirty.begin() + first, dirty.end(), false);
+            const auto end = size_t(next - dirty.begin());
+            const auto begin = first * pageSize;
+            const auto length = std::min(size - begin, (end - first) * pageSize);
+            regions.push_back({begin, begin, length});
+            copied += length;
+            first = end;
+        }
+        if (regions.empty()) return {};
+
+        if (!staging.coherent) {
+            const auto atom = gpu.props.limits.nonCoherentAtomSize;
+            std::vector<VkMappedMemoryRange> ranges;
+            for (const auto& region : regions) {
+                const auto start = region.srcOffset / atom * atom;
+                const auto end = region.srcOffset + region.size;
+                const auto alignedEnd = end + std::min((atom - end % atom) % atom,
+                                                       staging.allocation.bytes - end);
+                if (!ranges.empty() && start <= ranges.back().offset + ranges.back().size) {
+                    ranges.back().size = alignedEnd - ranges.back().offset;
+                } else {
+                    VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+                    range.memory = staging.allocation.handle;
+                    range.offset = start;
+                    range.size = alignedEnd - start;
+                    ranges.push_back(range);
+                }
+            }
+            VK_TRY(vkFlushMappedMemoryRanges(gpu.device, static_cast<uint32_t>(ranges.size()), ranges.data()));
+        }
+        gpu.submit([&](VkCommandBuffer cmd) {
+            vkCmdCopyBuffer(cmd, staging.buffer, destination.buffer,
+                            static_cast<uint32_t>(regions.size()), regions.data());
+            barrier(cmd, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT);
+        });
+        std::fill(dirty.begin(), dirty.end(), false);
+        return {copied, regions.size()};
+    }
+};
+
+static void verifyDirtyUpload(Gpu& gpu, uint32_t index) {
+    constexpr VkDeviceSize page = 4096;
+    constexpr VkDeviceSize bytes = 1024 * page + 113;
+    Buffer staging(gpu, bytes, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+    Buffer destination(gpu, bytes, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    Buffer readback(gpu, bytes, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    DirtyBufferPages dirty(bytes);
+    std::vector<uint8_t> expected(bytes, 0x7a);
+    auto* mapped = static_cast<uint8_t*>(staging.mapping);
+    std::memcpy(mapped, expected.data(), bytes);
+    dirty.mark(0, bytes);
+    dirty.upload(gpu, staging, destination);
+
+    const auto write = [&](VkDeviceSize offset, VkDeviceSize count, uint8_t value) {
+        dirty.mark(offset, count);
+        std::memset(mapped + offset, value, count);
+        std::fill_n(expected.data() + offset, count, value);
+    };
+    write(page * 12 + 11, 5, 0x93);
+    write(page * 17 - 4, 12, 0x47);
+    write(page * 17 + 20, 5, 0x61);
+    write(bytes - 7, 7, 0xba);
+    const auto copied = dirty.upload(gpu, staging, destination);
+    if (copied.bytes != 3 * page + 113 || copied.regions != 3)
+        throw std::runtime_error("Dirty upload selected the wrong byte count or regions");
+    // A clean upload must keep GPU contents even if unused staging bytes differ.
+    std::memset(mapped, 0, bytes);
+    if (dirty.upload(gpu, staging, destination).regions)
+        throw std::runtime_error("Dirty upload did not retire completed regions");
+
+    gpu.submit([&](VkCommandBuffer cmd) {
+        VkBufferCopy copy{0, 0, bytes};
+        vkCmdCopyBuffer(cmd, destination.buffer, readback.buffer, 1, &copy);
+        barrier(cmd, VK_ACCESS_HOST_READ_BIT, VK_PIPELINE_STAGE_HOST_BIT);
+    });
+    readback.sync(false);
+    if (std::memcmp(expected.data(), readback.mapping, bytes))
+        throw std::runtime_error("Dirty upload changed unexpected GPU bytes");
+    std::cout << "dirty-upload\t" << index << '\t' << gpu.props.deviceName
+              << '\t' << copied.bytes << '\t' << bytes << '\t' << copied.regions << '\t' << staging.coherent << '\n';
 }
 
 static void transfer(Gpu& source, Gpu& target, int from, int to) {
@@ -689,7 +884,12 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL debug(VkDebugUtilsMessageSeverityFlagBitsE
     return VK_FALSE;
 }
 
-static void run(const std::filesystem::path& shaders, bool validation, int selected, bool wave64, int sourceLane, bool mesh) {
+static void run(const std::filesystem::path& shaders, bool validation, int selected, const std::string& mode, int sourceLane) {
+    const bool pipelineLibrary = mode == "vertex-library";
+    const bool wave64 = mode == "wave64", mesh = mode == "mesh";
+    const bool vertexParams = mode == "vertex-params" || pipelineLibrary;
+    bool linkedPipeline = false;
+    const bool dirtyUpload = mode == "dirty-upload";
     VkApplicationInfo ai{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     ai.apiVersion = mesh ? VK_API_VERSION_1_2 : VK_API_VERSION_1_1;
     ai.pApplicationName = "RikoGPU reference";
@@ -738,21 +938,31 @@ static void run(const std::filesystem::path& shaders, bool validation, int selec
             std::cout << "mesh_unavailable\t" << i << '\n';
             continue;
         }
-        gpus[i] = std::make_unique<Gpu>(devices[i], wave64 ? VK_QUEUE_COMPUTE_BIT : VK_QUEUE_GRAPHICS_BIT, mesh);
+        gpus[i] = std::make_unique<Gpu>(devices[i], wave64 ? VK_QUEUE_COMPUTE_BIT : VK_QUEUE_GRAPHICS_BIT, mesh, pipelineLibrary);
         auto& gpu = *gpus[i];
         if (wave64) {
             verifyWave64(gpu, shaders, i, sourceLane);
             continue;
         }
-        auto mismatched = raster(gpu, shaders, mesh);
+        if (dirtyUpload) {
+            verifyDirtyUpload(gpu, i);
+            continue;
+        }
+        if (pipelineLibrary) {
+            std::cout << "pipeline\t" << i << '\t' << (gpu.hasPipelineLibrary ? "linked" : "monolithic") << '\n';
+            linkedPipeline |= gpu.hasPipelineLibrary;
+        }
+        auto mismatched = raster(gpu, shaders, mesh, vertexParams);
         std::cout << (mesh ? "mesh\t" : "raster\t") << i << '\t' << gpu.props.deviceName << '\t' << gpu.props.vendorID
                   << '\t' << gpu.props.deviceID << '\t' << mismatched << '\t' << gpu.props.driverVersion
                   << '\t' << gpu.props.apiVersion << '\n';
         if (mismatched) throw std::runtime_error("Raster output differs from analytic reference");
     }
+    if (pipelineLibrary && !linkedPipeline)
+        throw std::runtime_error("No requested GPU supports graphics pipeline libraries");
     if (mesh && std::none_of(gpus.begin(), gpus.end(), [](const auto& gpu) { return bool(gpu); }))
         throw std::runtime_error("No requested device supports Vulkan mesh shaders");
-    for (uint32_t i = 0; !mesh && !wave64 && i < count; ++i) if (gpus[i])
+    for (uint32_t i = 0; mode == "raster" && i < count; ++i) if (gpus[i])
         for (uint32_t j = 0; j < count; ++j) if (gpus[j])
             transfer(*gpus[i], *gpus[j], i, j);
     for (uint32_t i = 0; i < count; ++i) if (gpus[i])
@@ -763,15 +973,17 @@ int main(int argc, char** argv) {
     try {
         const std::string mode = argc >= 5 ? argv[4] : "raster";
         const bool wave64 = mode == "wave64";
-        const bool mesh = mode == "mesh";
-        if (argc < 2 || argc > 6 || (argc >= 5 && !wave64 && !mesh) || (argc == 6 && !wave64))
-            throw std::runtime_error("rikogpu SHADER_DIR [on|off] [GPU_INDEX] [mesh|wave64 [SOURCE_LANE]]");
+        if (argc < 2 || argc > 6 ||
+            (mode != "raster" && mode != "mesh" && mode != "vertex-params" &&
+             mode != "vertex-library" && mode != "dirty-upload" && !wave64) ||
+            (argc == 6 && !wave64))
+            throw std::runtime_error("rikogpu SHADER_DIR [on|off] [GPU_INDEX] [raster|mesh|vertex-params|vertex-library|dirty-upload|wave64 [SOURCE_LANE]]");
         const bool validation = argc < 3 || std::string(argv[2]) == "on";
         const int selected = argc < 4 ? -1 : std::stoi(argv[3]);
         const int sourceLane = argc < 6 ? -1 : std::stoi(argv[5]);
         if (sourceLane < -1 || sourceLane > 63)
             throw std::runtime_error("Wave64 source lane is out of range");
-        run(argv[1], validation, selected, wave64, sourceLane, mesh);
+        run(argv[1], validation, selected, mode, sourceLane);
         std::cout << "validation_errors\t" << errors.load() << '\n';
         return errors.load() ? 1 : 0;
     } catch (const std::exception& e) {

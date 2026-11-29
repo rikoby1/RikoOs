@@ -7,28 +7,29 @@ Scarlett EXE ve yanındaki yedi AMD64 DLL salt okunur incelendi. Ölçüm import
 | Durum | Doğrudan EXE | Bağlı DLL zinciri |
 | --- | ---: | ---: |
 | Toplam import kaydı | 587 | 599 |
-| Native prototipte doğrudan ad eşleşmesi | 91 | 167 |
-| Açık Kernel32 sağlayıcı eşlemesi | 0 | 21 |
-| Bitişik DLL'de doğrulanan export adı veya ordinal | 209 | 106 |
+| Native prototipte doğrudan ad eşleşmesi | 103 | 183 |
+| Açık Kernel32 sağlayıcı eşlemesi | 0 | 22 |
+| Bitişik DLL'de doğrulanan export adı veya ordinal | 206 | 100 |
 | FactoryX2 ve staging doğrulandı, kapsam kısmi | 1 | 0 |
-| Eksik sağlayıcı veya işlev | 286 | 305 |
+| Eksik sağlayıcı veya işlev | 277 | 294 |
 | Gerçek oyun çalışırken doğrulanan uyumluluk | 0 | 0 |
 
-Bu tur 293 doğrudan ve 308 bağlı eksik kayıtla başladı. Beş saat/takvim çağrısı ve iki CRT işlevi eklendi. Eksikler 286 ve 305 oldu. 91 native ad ve 209 bitişik DLL export’u toplam 300 statik aday oluşturuyor. Bir DirectStorage kaydı kısmi title ABI olarak izleniyor. Oyun kodu ve gerçek DLL initializer’ları yürütülmedi.
+The ten CRT memory and string providers reduce missing records from 284 to 278 directly and 299 to 294 in the DLL chain. Three direct and six transitive records moved from adjacent exports to native candidates. The WinMain command-line provider removes one further direct gap. The 103 native and 206 adjacent names give 309 direct static candidates. The title EXE and DLL initializers have yet to run.
 
 ## Davranış kanıtı
 
 | Kapsam | Doğrulanmış davranış | Açık kalan |
 | --- | --- | --- |
 | CRT ve süreç hazırlığı | Eşlenmiş sentetik PE üzerinden XMM argüman/sonuçları, yuvarlama, işaretli sıfır, sqrt domain hatası. Açıkça verilen dar command line, argc/argv ve ortam dizisi okundu. Dokuz C locale karakter çağrısında ASCII, EOF ve vertical tab sınandı. | Yerel kod sayfası ve wildcard genişletme. Süreç düzeyinde atexit/_cexit ve SEH filtreleri. |
+| CRT memory and strings | Checked unsigned byte comparison, 16-bit wchar_t, code-unit search, bounded lengths and NUL padding in a mapped PE. | Locale and secure CRT variants. |
 | Win32 | Sentetik PE üzerinden Sleep süresi ve UTC SYSTEMTIME. Kernel32 üzerinden GetModuleHandleW ve GetProcAddress ad/ordinal çağrısı. Kritik bölge recursion, nonblocking try, bekleme ve sahiplik. Koşul değişkenlerinde wake-one, wake-all, timeout ve kilidin geri alınması. | Eksik handle, dosya, threadpool ve gerçek misafir thread yaşam döngüsü. |
 | SRW ve koşullar | Win64 PE üzerinden shared/exclusive acquire, try ve timeout sonrası aynı modda sahiplik doğrulandı. Rust testi iki okuyucuyu ve koşul bildirimini sınadı. | Gerçek oyunun iş parçacığı yaşam döngüsü. |
 | Yukarı akış DLL zinciri | İki ayrı eşlenmiş sentetik DLL, bağımlılık önce olacak şekilde TLS ve DllMain çalıştırdı. İkinci DLL hata verdiğinde EXE başlamadı. Ayrı bir zincirde DllMain, EXE başlamadan aynı misafir argc/argv durumuna ulaştı. | Gerçek DLL transitif IAT bağları, Linux GS çağrısı, exception dispatch ve oyun girişi. |
-| Linux | Kullanıcı bir önceki sürümde Debian 13.5 WSL2 üzerinde 18/18 native ve 86 Python testi, bir atlama bildirdi. | Güncel libm/gmtime_r, CRT süreç ve sonlandırma tabloları, DLL attach ve çok modüllü GS/TLS Linux koşusu. |
+| Linux | The user reports 38 native and 96 Python WSL passes with two skips. | Linux verification of the new CRT string providers. |
 | CRT sonlandırma | Mapped DLL attach sırasında kayıt yaptı, EXE kendi tablosunu kullandı ve DLL callbacki detach sırasında çalıştı. LIFO, bozuk hedefler ve yeniden başlatma gereksinimi sınandı. | Gerçek CRT sonlandırma ve misafirler arası thread davranışı. |
 | Çok modüllü GS/TLS | Ayrı TLS slotlarını, hizalamayı ve yalıtımı denetleyen taşınabilir test geçti. | Linux-only eşlenmiş DLL/EXE GS testi WSL erişim engeli nedeniyle bekliyor. |
-| AMD64 unwind | XMM6–XMM15 save kayıtları ve 128 bit geri yükleme sınandı. Yakın kayıt için Windows RtlVirtualUnwind ile eşleşti. | İlk oyun TLS callback’i bitişik VCRUNTIME140_1 içindeki __CxxFrameHandler4’e gidiyor. Başlık EHs/noexcept gösteriyor, unwind ve try tablosu bayrakları kapalı. Sentetik Win64 handler search ve unwind çağrılarını aldı. Misafir stack snapshot dolaşımı ve Linux fault snapshot ile Win64 handler çağrısı sınandı. Canlı Linux signal capture, context restore ve gerçek FH4 açık. |
-| DirectStorage | Gerçek FactoryX2 IID ve slot 8 ile 32 MiB staging isteği sentetik PE’de çalıştı. IUnknown ve yanlış GUID/size sınandı. | FileX, QueueX1, StatusArrayX IID ve üç factory slotu gerçek çağrı yerlerinden doğrulandı. Seri testte COM ömrü doğrulandı. Çoklu kuyruğun, file Close/GetHandle ve event/fence sözleşmelerinin gerçek yürütmesi açık. |
+| AMD64 unwind | XMM6–XMM15 save kayıtları ve 128 bit geri yükleme sınandı. Yakın kayıt için Windows RtlVirtualUnwind ile eşleşti. | İlk oyun TLS callback’i bitişik VCRUNTIME140_1 içindeki __CxxFrameHandler4’e gidiyor. Başlık EHs/noexcept gösteriyor, unwind ve try tablosu bayrakları kapalı. Sentetik Win64 handler search ve unwind çağrılarını aldı. Misafir stack snapshot dolaşımı ve Linux fault snapshot ile Win64 handler çağrısı sınandı. Ayrı worker canlı CPU hatası yakalıyor. Windows okuma/yazma testi geçti. Linux derleme ve ucontext doğrulaması, context restore ve gerçek FH4 açık. |
+| DirectStorage | Gerçek FactoryX2 IID ve slot 8 ile 32 MiB staging isteği sentetik PE’de çalıştı. IUnknown ve yanlış GUID/size sınandı. | FileX, QueueX1, StatusArrayX IID ve üç factory slotu gerçek çağrı yerlerinden doğrulandı. Seri testte COM ömrü doğrulandı. File.Close sentetik seri kuyruğu kapatmadan önce tamamladı. Çoklu kuyruk, GetHandle ve event/fence sözleşmelerinin gerçek yürütmesi açık. |
 
 Linux'ta CRT matematiği libm, UTC dönüşümü libc gmtime_r, bekleme Rust std üzerinden yürür. Windows testleri aynı Win64 girişlerini platforma uygun host işlemleriyle sınar. [Microsoft CRT matematik davranışı](https://learn.microsoft.com/en-us/cpp/c-runtime-library/floating-point-support)
 
@@ -38,25 +39,25 @@ VIctory-NVIDIA için yerel origin ile eşleşen d12eb1b revizyonunun Windows yü
 
 | DLL | İlk ölçüm | Tur başlangıcı | Güncel |
 | --- | ---: | ---: | ---: |
-| `msvcp140.dll` | 149 | 146 | 115 |
-| `libhttpclient.gdk.dll` | 131 | 116 | 101 |
-| `bink2scarlett.dll` | 41 | 38 | 26 |
-| `xboxbvhbuilder.dll` | 31 | 29 | 22 |
-| `vcruntime140.dll` | 29 | 29 | 22 |
-| `vcruntime140_1.dll` | 19 | 19 | 14 |
+| `msvcp140.dll` | 149 | 146 | 113 |
+| `libhttpclient.gdk.dll` | 131 | 116 | 97 |
+| `bink2scarlett.dll` | 41 | 38 | 25 |
+| `xboxbvhbuilder.dll` | 31 | 29 | 21 |
+| `vcruntime140.dll` | 29 | 29 | 20 |
+| `vcruntime140_1.dll` | 19 | 19 | 13 |
 | `amd_fidelityfx_loader_xbox.dll` | 9 | 7 | 5 |
-| **Toplam** | **409** | **384** | **305** |
+| **Toplam** | **409** | **384** | **294** |
 
 | API ailesi | İlk ölçüm | Tur başlangıcı | Güncel |
 | --- | ---: | ---: | ---: |
 | `crt.runtime` | 54 | 44 | 29 |
 | `win32.synch` | 48 | 46 | 6 |
 | `crt.stdio` | 42 | 42 | 42 |
-| `crt.string` | 27 | 27 | 19 |
+| `crt.string` | 27 | 27 | 14 |
 | `win32.processthreads` | 23 | 20 | 14 |
 | `win32.file` | 21 | 19 | 19 |
 | `win32.rtlsupport` | 20 | 19 | 16 |
-| `win32.errorhandling` | 19 | 18 | 18 |
+| `win32.errorhandling` | 19 | 18 | 12 |
 | `win32.libraryloader` | 16 | 14 | 14 |
 | `network` | 15 | 15 | 15 |
 | `win32.threadpool` | 14 | 14 | 14 |
@@ -86,7 +87,7 @@ VIctory-NVIDIA için yerel origin ile eşleşen d12eb1b revizyonunun Windows yü
 | `win32.memory` | 1 | 1 | 1 |
 | `win32.processtopology-obsolete` | 1 | 1 | 1 |
 | `win32.profile` | 1 | 0 | 0 |
-| **Toplam** | **409** | **384** | **305** |
+| **Toplam** | **409** | **384** | **294** |
 
 
 Tam sınıflandırmayı tekrar almak için `python -m runtime.startup_check <yerel-PE> --dependencies` çalıştırılır. `--details` yerel kullanım için sağlayıcı, sembol, importer ve karar satırlarını ekler.

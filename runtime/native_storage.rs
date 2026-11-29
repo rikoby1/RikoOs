@@ -40,6 +40,7 @@ struct FileMethods {
     query_interface: extern "win64" fn(&File, usize, usize) -> u32,
     add_ref: extern "win64" fn(&File) -> u32,
     release: extern "win64" fn(&File) -> u32,
+    close: extern "win64" fn(&File),
 }
 
 extern "win64" fn add_ref(file: &File) -> u32 {
@@ -58,9 +59,33 @@ extern "win64" fn release(file: &File) -> u32 {
     }
     file.references.set(count - 1);
     if count == 1 {
-        (file.dispatch)(CLOSE_FILE, file.handle.replace(0).into(), 0, 0, 0, 0, 0);
+        close_handle(file);
     }
     count - 1
+}
+
+fn close_handle(file: &File) {
+    let handle = file.handle.replace(0);
+    if handle != 0 {
+        (file.dispatch)(CLOSE_FILE, handle.into(), 0, 0, 0, 0, 0);
+    }
+}
+
+extern "win64" fn close_file(file: &File) {
+    if file.handle.get() == 0 {
+        return;
+    }
+    // Mapped fixture ownership keeps the only queue and file alive. Submit
+    // already-accepted work before invalidating its backend source handle.
+    if let Some(scope) = FIXTURE_FACTORY.with(Cell::get) {
+        let factory = unsafe { &*(scope.factory as *const Factory<'_>) };
+        if ptr::eq(factory.file, file)
+            && (factory.queue.pending_files.get() != 0 || factory.queue.marked.get())
+        {
+            submit(factory.queue);
+        }
+    }
+    close_handle(file);
 }
 
 extern "win64" fn file_query(file: &File, iid: usize, out: usize) -> u32 {
@@ -73,6 +98,7 @@ static FILE: FileMethods = FileMethods {
     query_interface: file_query,
     add_ref,
     release,
+    close: close_file,
 };
 
 #[repr(C)]
@@ -195,7 +221,10 @@ extern "win64" fn enqueue_request(queue: &Queue<'_>, request: &[u8; REQUEST_SIZE
     }
     let file = queue.file;
     let pointer = u64::from_le_bytes(request[FILE_OFFSET..FILE_OFFSET + 8].try_into().unwrap());
-    if pointer != ptr::from_ref(file) as u64 || (file.vtable.add_ref)(file) == 0 {
+    if pointer != ptr::from_ref(file) as u64
+        || file.handle.get() == 0
+        || (file.vtable.add_ref)(file) == 0
+    {
         queue.record_error(E_INVALIDARG);
         return;
     }
@@ -680,6 +709,7 @@ fn submit_fixture(factory: &Factory<'_>, request: &[u8; REQUEST_SIZE]) -> u32 {
 
 const _: () = {
     assert!(std::mem::offset_of!(FileMethods, release) == 0x10);
+    assert!(std::mem::offset_of!(FileMethods, close) == 0x18);
     assert!(std::mem::offset_of!(FactoryMethods, open_file) == 0x20);
     assert!(std::mem::offset_of!(QueueMethods, enqueue_request) == 0x18);
     assert!(std::mem::offset_of!(QueueMethods, enqueue_status) == 0x20);

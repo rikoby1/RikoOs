@@ -50,3 +50,15 @@ Run `python -m graphics.check_wave64` to decode an original XDAT compute variant
 ## Vertex and mesh export verification
 
 Run `python -m graphics.check_exports` for the original RDNA2 POS0 fixture. Append `--archive <local-shaders.rpf>` to feed an export candidate from each title stage kind through the same Vulkan geometry paths. The archive mode uses synthetic VGPR values and scans only a bounded prefix. It exercises the selected position export semantics and does not establish instruction boundaries or validate the full title shader. RTX 3050 runs the mesh branch through VK_EXT_mesh_shader. GPUs without the feature are reported explicitly; the Radeon in the test supports the vertex branch. [Vulkan mesh shader feature](https://docs.vulkan.org/features/latest/features/proposals/VK_EXT_mesh_shader.html)
+
+## Local title vertex execution
+
+Run `python -m graphics.check_title_vertex <local-shaders.rpf>` to translate an eligible title vertex entry from its initial VGPR through both position and parameter exports. The bounded reader checks the first 128 records. This probe binds VertexIndex, compiles GLSL to SPIR-V and runs an analytic pixel comparison with a reference fragment shader. It covers resource-free straight-line GFX10 entries with this particular binding. Shader assets and generated shader files stay local to the temporary test directory.
+
+### Sparse Vulkan buffer upload
+
+Run `python -c "from graphics.check import build; import subprocess; subprocess.run([build(), '.', 'on', '-1', 'dirty-upload'], check=True)"` from the root. This checks coalesced 4 KiB regions, a final partial page and an empty resubmit against a full-buffer oracle. The staging buffer has an exclusive CPU writer and can be reused after its fence. Arbitrary guest CPU writes and GPU-to-CPU ownership transitions are outside the probe.
+
+### Graphics pipeline libraries with an original vertex entry
+
+Use `python -m graphics.check_title_vertex <local-shaders.rpf> --pipeline-library`. On a supporting device the test builds four libraries and links the executable Vulkan pipeline. Other devices print their monolithic fallback. The overall library test requires at least one linked pipeline. The original vertex program runs with a reference fragment shader and analytic pixel verification. Guest register-packet reconstruction and persistent cache measurements are open.

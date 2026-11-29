@@ -120,6 +120,23 @@ extern "win64" fn command_line() -> usize {
     get(0, |process| process.command_line.as_ptr() as usize)
 }
 
+extern "win64" fn winmain_command_line() -> usize {
+    get(0, |process| {
+        let bytes = process.command_line.as_bytes();
+        // The basename token can contain whitespace inside quoted segments.
+        let mut quoted = false;
+        let token_end = bytes.iter().position(|&byte| {
+            if byte == b'"' {
+                quoted = !quoted;
+            }
+            byte <= b' ' && !quoted
+        }).unwrap_or(bytes.len());
+        let tail = bytes[token_end..].iter().position(|&byte| byte > b' ')
+            .map_or(bytes.len(), |offset| token_end + offset);
+        process.command_line.as_ptr().wrapping_add(tail) as usize
+    })
+}
+
 extern "win64" fn configure_argv(mode: i32) -> i32 {
     get(EINVAL, |process| match mode {
         0 => {
@@ -181,6 +198,7 @@ pub fn address(id: u32) -> usize {
         60 => argv as extern "win64" fn() -> usize as usize,
         61 => initialize_environment as extern "win64" fn() -> i32 as usize,
         62 => initial_environment as extern "win64" fn() -> usize as usize,
+        171 => winmain_command_line as extern "win64" fn() -> usize as usize,
         63 => get_errno as extern "win64" fn(usize) -> i32 as usize,
         _ => 0,
     }

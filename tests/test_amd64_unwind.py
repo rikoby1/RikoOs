@@ -34,6 +34,35 @@ class UnwindTests(unittest.TestCase):
                                          stack_base=0x1000, stack=stack)
         self.assertEqual((result.rip, result.rsp, result.registers), (RETURN, 0x1040, {5: 0xabcd, 6: 0x1234}))
 
+    def test_xmm_near_and_far_save_preserve_all_bits(self):
+        saved = bytes.fromhex("67452301efcdab89f0debc9a78563412")
+        for kind, register, offset in ((8, 6, 0x20), (9, 15, 0x100020)):
+            with self.subTest(kind=kind):
+                wide = kind == 9
+                encoded_offset = struct.pack("<I" if wide else "<H", offset if wide else offset // 16)
+                allocation = offset + 24
+                header = bytes((1, 14, 6 if wide else 5, 0, 14, register << 4 | kind))
+                recipe = decode_unwind_info(header + encoded_offset + bytes((7, 0x11))
+                                            + struct.pack("<I", allocation) + (b"" if wide else b"\0\0"))
+                stack = bytearray(allocation + 8)
+                stack[offset:offset + 16] = saved
+                struct.pack_into("<Q", stack, allocation, RETURN)
+                options = dict(rsp=0x1000, stack_base=0x1000, stack=stack, registers={},
+                               xmm={register: bytes(16), 12: bytes([0xa5]) * 16})
+                before = unwind_prologue_or_body(recipe, pc_offset=7, **options)
+                self.assertEqual(before.xmm[register], bytes(16))
+                after = unwind_prologue_or_body(recipe, pc_offset=14, **options)
+                self.assertEqual((after.rip, after.rsp), (RETURN, 0x1000 + allocation + 8))
+                self.assertEqual(after.xmm[register], saved)
+                self.assertEqual(after.xmm[12], bytes([0xa5]) * 16)
+                with self.assertRaisesRegex(ValueError, "outside the stack"):
+                    unwind_prologue_or_body(recipe, pc_offset=14, **dict(options, stack=stack[:offset + 15]))
+
+        for malformed in (bytes((1, 4, 2, 0, 4, 0x58, 1, 0)),
+                          bytes((1, 4, 3, 0, 4, 0x69, 1, 0, 0, 0, 0, 0))):
+            with self.assertRaises(ValueError):
+                decode_unwind_info(malformed)
+
     def test_unsupported_and_truncated_recipes_and_outside_stack(self):
         for data in (b"", bytes((9, 0, 0, 0)), bytes((1, 1, 1, 0, 1, 0x41, 0, 0)),
                      bytes((1, 5, 2, 0, 1, 0x30, 5, 0x42))):
@@ -90,6 +119,47 @@ class UnwindTests(unittest.TestCase):
                 self.assertEqual((result.rip, result.rsp, result.registers[3]),
                                  (oracle_rip, oracle_rsp, oracle_rbx))
 
+
+    @unittest.skipUnless(sys.platform == "win32" and ctypes.sizeof(ctypes.c_void_p) == 8,
+                         "Windows AMD64 unwind reference required")
+    def test_xmm_save_matches_windows_rtl_virtual_unwind(self):
+        class RuntimeFunction(ctypes.Structure):
+            _fields_ = [(name, ctypes.c_uint32) for name in ("begin", "end", "unwind")]
+
+        api = ctypes.WinDLL("ntdll").RtlVirtualUnwind
+        api.argtypes = [ctypes.c_uint32, ctypes.c_uint64, ctypes.c_uint64, ctypes.POINTER(RuntimeFunction),
+                        ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_uint64),
+                        ctypes.c_void_p]
+        api.restype = ctypes.c_void_p
+        image = ctypes.create_string_buffer(256)
+        base = ctypes.addressof(image)
+        # sub rsp, 0x38; movaps [rsp+0x20], xmm6; nop; int3.
+        instructions = bytes.fromhex("48 83 ec 38 0f 29 74 24 20 90 cc")
+        raw = bytes((1, 9, 3, 0, 9, 0x68, 2, 0, 4, 0x62, 0, 0))
+        ctypes.memmove(base + 0x20, instructions, len(instructions))
+        ctypes.memmove(base + 0x80, raw, len(raw))
+        entry = RuntimeFunction(0x20, 0x20 + len(instructions), 0x80)
+        stack = ctypes.create_string_buffer(80)
+        rsp = (ctypes.addressof(stack) + 15) & ~15
+        saved = bytes(range(16))
+        ctypes.memmove(rsp + 32, saved, len(saved))
+        ctypes.memmove(rsp + 56, struct.pack("<Q", RETURN), 8)
+        storage = ctypes.create_string_buffer(1248)
+        aligned = (ctypes.addressof(storage) + 15) & ~15
+        context = (ctypes.c_uint8 * 1232).from_address(aligned)
+        pc = base + 0x29
+        struct.pack_into("<I", context, 48, 0x0010000b)
+        struct.pack_into("<Q", context, 152, rsp)
+        struct.pack_into("<Q", context, 248, pc)
+        handler_data, establisher = ctypes.c_void_p(), ctypes.c_uint64()
+        self.assertIsNone(api(0, base, pc, ctypes.byref(entry), aligned,
+                              ctypes.byref(handler_data), ctypes.byref(establisher), None))
+        actual = unwind_prologue_or_body(decode_unwind_info(raw), pc_offset=9, rsp=rsp, registers={},
+                                         stack_base=rsp, stack=ctypes.string_at(rsp, 64))
+        self.assertEqual(actual.xmm[6], bytes(context[0x200:0x210]))
+        self.assertEqual(actual.xmm[6], saved)
+        self.assertEqual(actual.rip, struct.unpack_from("<Q", context, 248)[0])
+        self.assertEqual(actual.rsp, struct.unpack_from("<Q", context, 152)[0])
 
     def test_epilogue_extended_pop_and_malformed_sequences(self):
         stack = struct.pack("<QQ", SAVED_RBX, RETURN)

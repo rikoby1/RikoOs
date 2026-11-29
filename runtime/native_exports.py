@@ -72,6 +72,22 @@ CRT_SYMBOLS = (
 )
 
 
+CRT_TRIG_SYMBOLS = tuple(("api-ms-win-crt-math-l1-1-0.dll", name) for name in (
+    "acos", "acosf", "asin", "asinf", "atan", "atanf", "cbrtf", "cos", "cosf",
+    "sin", "sinf", "tan", "tanf", "atan2", "atan2f",
+))
+
+
+CRT_LOG_REMAINDER_SYMBOLS = tuple(("api-ms-win-crt-math-l1-1-0.dll", name) for name in (
+    "log", "logf", "log2", "log2f", "log10f", "fmod", "fmodf", "remainderf", "erff",
+))
+
+
+CRT_EXIT_SYMBOLS = tuple((CRT_RUNTIME_API, name) for name in (
+    "_initialize_onexit_table", "_register_onexit_function", "_execute_onexit_table",
+))
+
+
 UNWIND_LOOKUP = ("api-ms-win-core-rtlsupport-l1-1-0.dll", "RtlLookupFunctionEntry")
 
 
@@ -131,7 +147,7 @@ NATIVE_ALIASES = {("kernel32.dll", key[1]): key
 
 KNOWN_NATIVE_IMPORTS = frozenset(
     WIN32_SYMBOLS + FILE_SYMBOLS + THREAD_SYMBOLS + TIME_SYMBOLS + XMEM_SYMBOLS
-    + VMEM_SYMBOLS + PHYSICAL_SYMBOLS + CRT_SYMBOLS + CRT_MATH_SYMBOLS + CRT_CTYPE_SYMBOLS + MODULE_SYMBOLS + SYNC_SYMBOLS + CONDITION_SYMBOLS + WIN32_CLOCK_SYMBOLS + PROCESS_SYMBOLS + (VMEM_QUERY_SYMBOL, CURRENT_PROCESS_SYMBOL, UNWIND_LOOKUP)
+    + VMEM_SYMBOLS + PHYSICAL_SYMBOLS + CRT_SYMBOLS + CRT_EXIT_SYMBOLS + CRT_MATH_SYMBOLS + CRT_TRIG_SYMBOLS + CRT_LOG_REMAINDER_SYMBOLS + CRT_CTYPE_SYMBOLS + MODULE_SYMBOLS + SYNC_SYMBOLS + CONDITION_SYMBOLS + WIN32_CLOCK_SYMBOLS + PROCESS_SYMBOLS + (VMEM_QUERY_SYMBOL, CURRENT_PROCESS_SYMBOL, UNWIND_LOOKUP)
 ) | NATIVE_ALIASES.keys()
 FIXTURE_ONLY_IMPORTS = frozenset({("xcrdapi.dll", "DStorageGetFactory")})
 
@@ -149,7 +165,7 @@ def win32_bindings(lookup, *, files=False, thread=False, xmem=False, vmem=False,
     if vmem:
         groups.extend(((24, VMEM_SYMBOLS), (28, (VMEM_QUERY_SYMBOL,))))
     if crt:
-        groups.extend(((30, CRT_SYMBOLS), (41, CRT_MATH_SYMBOLS), (57, PROCESS_SYMBOLS), (64, CRT_CTYPE_SYMBOLS)))
+        groups.extend(((30, CRT_SYMBOLS), (41, CRT_MATH_SYMBOLS), (57, PROCESS_SYMBOLS), (64, CRT_CTYPE_SYMBOLS), (84, CRT_EXIT_SYMBOLS), (128, CRT_TRIG_SYMBOLS), (143, CRT_LOG_REMAINDER_SYMBOLS)))
     if unwind:
         groups.append((37, (UNWIND_LOOKUP,)))
     if modules:

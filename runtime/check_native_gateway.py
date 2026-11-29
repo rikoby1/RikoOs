@@ -22,11 +22,11 @@ from runtime.pages import PAGE_SIZE, PageMemory
 from runtime.xmem import PhysicalCalls
 from runtime.asset_files import AssetFiles
 from runtime.file_calls import ERROR_INVALID_HANDLE, ERROR_NOT_SUPPORTED, INVALID_HANDLE, FileCalls
-from runtime.fixture_pe import (STORAGE_FACTORY_IMPORT, make_condition_fixture, make_critical_section_fixture, make_crt_fixture, make_ctype_fixture, make_export_library, make_file_fixture, make_fixture, make_initialized_library,
+from runtime.fixture_pe import (STORAGE_FACTORY_IMPORT, make_condition_fixture, make_critical_section_fixture, make_crt_exit_fixture, make_crt_fixture, make_ctype_fixture, make_export_library, make_file_fixture, make_fixture, make_initialized_library,
                                 make_math_fixture, make_module_lookup_fixture, make_process_fixture, make_process_library, make_static_tls_fixture, make_storage_fixture, make_thread_fixture,
                                 make_unwind_fixture, make_virtual_memory_fixture)
 from runtime.guest import install_tls, patch_image, resolve_imports
-from runtime.native_exports import (CONDITION_SYMBOLS, CRT_CTYPE_SYMBOLS, CRT_MATH_SYMBOLS, CRT_SYMBOLS, CURRENT_PROCESS_SYMBOL, FILE_SYMBOLS, MODULE_SYMBOLS, PROCESS_SYMBOLS, SYNC_SYMBOLS, PHYSICAL_SYMBOLS,
+from runtime.native_exports import (CONDITION_SYMBOLS, CRT_CTYPE_SYMBOLS, CRT_EXIT_SYMBOLS, CRT_LOG_REMAINDER_SYMBOLS, CRT_MATH_SYMBOLS, CRT_SYMBOLS, CRT_TRIG_SYMBOLS, CURRENT_PROCESS_SYMBOL, FILE_SYMBOLS, MODULE_SYMBOLS, PROCESS_SYMBOLS, SYNC_SYMBOLS, PHYSICAL_SYMBOLS,
                                     THREAD_SYMBOLS, TIME_SYMBOLS, UNWIND_LOOKUP, VMEM_QUERY_SYMBOL, VMEM_SYMBOLS,
                                     WIN32_CLOCK_SYMBOLS, WIN32_SYMBOLS, XMEM_SYMBOLS, win32_bindings)
 from runtime.native_image import EXECUTE, READ, WRITE, check_code_targets, load_fixture, page_permissions
@@ -43,6 +43,17 @@ class ModuleInitializer(ctypes.Structure):
         ("base", ctypes.c_size_t), ("entry", ctypes.c_size_t),
         ("callbacks", ctypes.POINTER(ctypes.c_size_t)), ("count", ctypes.c_size_t),
         ("writable_rva", ctypes.c_size_t), ("writable_size", ctypes.c_size_t),
+    ]
+
+
+class CrtImage(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_size_t) for name in ("code_rva", "code_size", "table_rva", "table_size")]
+
+
+class TlsInput(ctypes.Structure):
+    _fields_ = [
+        ("template", ctypes.c_void_p), ("size", ctypes.c_size_t),
+        ("slot", ctypes.c_size_t), ("alignment", ctypes.c_size_t),
     ]
 
 
@@ -86,6 +97,10 @@ class NativeGateway(unittest.TestCase):
             *cls.library.riko_start_mapped_fixture.argtypes, ctypes.POINTER(ModuleInitializer), ctypes.c_size_t,
         ]
         cls.library.riko_start_chain_fixture.restype = ctypes.c_uint32
+        cls.library.riko_start_crt_chain_fixture.argtypes = [
+            *cls.library.riko_start_chain_fixture.argtypes, ctypes.POINTER(CrtImage),
+        ]
+        cls.library.riko_start_crt_chain_fixture.restype = ctypes.c_uint32
         cls.library.riko_start_process_fixture.argtypes = [
             *cls.library.riko_start_chain_fixture.argtypes, ctypes.POINTER(ProcessInput),
         ]
@@ -108,6 +123,10 @@ class NativeGateway(unittest.TestCase):
                 ctypes.c_void_p, *([ctypes.c_size_t] * 5),
             ]
             cls.library.riko_start_static_tls_fixture.restype = ctypes.c_uint32
+            cls.library.riko_start_static_tls_chain_fixture.argtypes = [
+                *cls.library.riko_start_chain_fixture.argtypes, ctypes.POINTER(TlsInput), ctypes.c_size_t,
+            ]
+            cls.library.riko_start_static_tls_chain_fixture.restype = ctypes.c_uint32
         cls.library.riko_fixture_factory_export.argtypes = []
         cls.library.riko_fixture_factory_export.restype = ctypes.c_size_t
         cls.library.riko_start_storage_fixture.argtypes = [
@@ -332,6 +351,43 @@ class NativeGateway(unittest.TestCase):
                     self.assertEqual([future.result(timeout=15) for future in results],
                                      [int.from_bytes(b"seed", "little")] * 2)
                 self.assertEqual(template.raw[:len(initialized[0])], b"seed\0\0")
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux AMD64 GS base required")
+    def test_library_and_exe_use_distinct_slots_before_entry(self):
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            root = Path(directory)
+            exports = {("fixture.dll", "Hash"): self.library.riko_fixture_import()}
+            exports.update(win32_bindings(self.library.riko_win32_export))
+            fixtures, templates, tls_inputs = [], [], []
+            for slot, name in ((9, "dependency.dll"), (2, "main.exe")):
+                data = bytearray(make_static_tls_fixture())
+                if name.endswith(".dll"):
+                    data[0x97] |= 0x20  # IMAGE_FILE_DLL in the fixture COFF header.
+                path = root / name
+                path.write_bytes(data)
+                image, mapped = (map_library if name.endswith(".dll") else map_image)(path)
+                check_code_targets(image, image.entry, *image.tls.callbacks)
+                bindings = resolve_imports(image.imports, exports)
+                prepared = []
+
+                def prepare(base):
+                    patch_image(mapped, image, base, bindings)
+                    prepared.append(install_tls(mapped, image.tls, slot))
+
+                base = stack.enter_context(load_fixture(image, mapped, prepare))
+                callbacks = (ctypes.c_size_t * len(image.tls.callbacks))(*image.tls.callbacks)
+                fixtures.append((base, image.entry, callbacks, len(callbacks), 0x2000, 0x200))
+                # Simulate a distinct initialized TLS value for each module.
+                contents = b"lib!" + prepared[0][4:] if slot == 9 else prepared[0]
+                templates.append(ctypes.create_string_buffer(contents))
+                tls_inputs.append(TlsInput(ctypes.addressof(templates[-1]), len(contents), slot, image.tls.alignment))
+            dlls = (ModuleInitializer * 1)(ModuleInitializer(*fixtures[0]))
+            base, entry, callbacks, count, rva, size = fixtures[1]
+            inputs = (TlsInput * 2)(*tls_inputs)
+            args = (base, entry, callbacks, count, FILE_HOST(), rva, size, dlls, len(dlls), inputs, len(inputs))
+            self.assertEqual(self.library.riko_start_static_tls_chain_fixture(*args), int.from_bytes(b"seed", "little"))
+            inputs[1].slot = inputs[0].slot
+            self.assertEqual(self.library.riko_start_static_tls_chain_fixture(*args), 0x80070057)
 
     def test_mapped_pe_submits_through_factory_and_file_import(self):
         self.run_mapped_storage()
@@ -564,6 +620,50 @@ class NativeGateway(unittest.TestCase):
                         payload = ctypes.string_at(base + 0x2348, 28)
                         self.assertEqual(struct.unpack("<Q4s4xQI", payload), (0, b"RIKO", 0, 12))
 
+    def test_crt_exit_tables_execute_lifo_and_require_reinitialization(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "crt-exit.exe"
+            path.write_bytes(make_crt_exit_fixture(CRT_EXIT_SYMBOLS))
+            image, mapped = map_image(path)
+            check_code_targets(image, image.entry, 0x1200, 0x1220)
+            exports = win32_bindings(self.library.riko_win32_export, crt=True)
+            bindings = resolve_imports(image.imports, exports)
+            with load_fixture(image, mapped, lambda address: patch_image(mapped, image, address, bindings)) as base:
+                rc = self.library.riko_start_crt_fixture(
+                    base, image.entry, 0x1000, 0x400, 0x3000, 0x40, 0x2000, 0x800,
+                )
+                self.assertEqual(rc, 0)
+                self.assertEqual(ctypes.c_uint32.from_address(base + 0x2340).value, 21)
+                actual = struct.unpack("<11i", ctypes.string_at(base + 0x2350, 44))
+                self.assertEqual(actual, (-1, -1, 0, -1, 0, 0, 0, 0, -1, 0, 0))
+
+    def test_crt_dll_registers_on_attach_and_executes_on_detach(self):
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            root = Path(directory)
+            exports = win32_bindings(self.library.riko_win32_export, crt=True)
+            fixtures = []
+            for library in (False, True):
+                path = root / ("dependency.dll" if library else "main.exe")
+                path.write_bytes(make_crt_exit_fixture(CRT_EXIT_SYMBOLS, library=library))
+                image, mapped = (map_library if library else map_image)(path)
+                check_code_targets(image, image.entry, 0x1200, 0x1220)
+                bindings = resolve_imports(image.imports, exports)
+                base = stack.enter_context(load_fixture(
+                    image, mapped, lambda address: patch_image(mapped, image, address, bindings),
+                ))
+                fixtures.append((base, image.entry, (ctypes.c_size_t * 0)(), 0, 0x2000, 0xa00))
+            base, entry, callbacks, count, rva, size = fixtures[0]
+            dll_base = fixtures[1][0]
+            dlls = (ModuleInitializer * 1)(ModuleInitializer(*fixtures[1]))
+            crt = (CrtImage * 2)(CrtImage(0x1000, 0x400, 0x3000, 0x200),
+                                  CrtImage(0x1000, 0x400, 0x3000, 0x200))
+            self.assertEqual(self.library.riko_start_crt_chain_fixture(
+                base, entry, callbacks, count, FILE_HOST(), rva, size, dlls, len(dlls), crt,
+            ), 0)
+            self.assertEqual(ctypes.c_uint32.from_address(base + 0x2340).value, 21)
+            self.assertEqual(ctypes.c_uint32.from_address(dll_base + 0x2340).value, 1)
+            self.assertEqual(ctypes.c_int32.from_address(dll_base + 0x236c).value, 0)
+
     def test_native_unwind_lookup_finds_only_owned_function_ranges(self):
         for unsorted in (False, True):
             with self.subTest(unsorted=unsorted), tempfile.TemporaryDirectory() as directory:
@@ -684,6 +784,81 @@ class NativeGateway(unittest.TestCase):
                 self.assertEqual(math.copysign(1, actual[8]), 1.)
                 self.assertTrue(math.isnan(actual[12]))
                 self.assertEqual(actual[13], 3.)
+
+    def test_trig_and_cube_root_bind_through_pe_iat(self):
+        for invalid in (False, True):
+            with self.subTest(invalid=invalid), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "trig.exe"
+                err = CRT_SYMBOLS[2]
+                imports = (*CRT_TRIG_SYMBOLS, err)
+                operands = [
+                    (0., 0., False), (-1., 0., True), (-1., 0., False), (1., 0., True),
+                    (math.inf, 0., False), (1., 0., True), (-8., 0., True),
+                    (0., 0., False), (math.pi / 2, 0., True), (-0., 0., False),
+                    (math.pi / 2, 0., True), (0., 0., False), (0., 0., True),
+                    (-0., -1., False), (1., -1., True),
+                ]
+                if invalid:
+                    operands[0] = (2., 0., False)
+                    operands[7] = (math.inf, 0., False)
+                path.write_bytes(make_math_fixture(imports, operands))
+                image, mapped = map_image(path)
+                check_code_targets(image, image.entry)
+                exports = win32_bindings(self.library.riko_win32_export, crt=True)
+                bindings = resolve_imports(image.imports, exports)
+                callbacks = (ctypes.c_size_t * 0)()
+                with load_fixture(image, mapped, lambda address: patch_image(mapped, image, address, bindings)) as base:
+                    rc = self.library.riko_start_mapped_fixture(
+                        base, image.entry, callbacks, 0, FILE_HOST(), 0x2000, 0xa00,
+                    )
+                    self.assertEqual(rc, 33 if invalid else 0)
+                    expected = [math.pi / 2, math.pi, -math.pi / 2, math.pi / 2, math.pi / 2,
+                                math.pi / 4, -2., 1., 0., -0., 1., 0., 0., -math.pi, 3 * math.pi / 4]
+                    for index, (want, (_, _, single)) in enumerate(zip(expected, operands)):
+                        fmt = "<f" if single else "<d"
+                        got, = struct.unpack(fmt, ctypes.string_at(base + 0x2340 + 8 * index, struct.calcsize(fmt)))
+                        if invalid and index in (0, 7):
+                            self.assertTrue(math.isnan(got))
+                        else:
+                            self.assertAlmostEqual(got, want, places=6 if single else 14)
+                        if index == 9:
+                            self.assertEqual(math.copysign(1., got), -1.)
+
+    def test_log_remainder_and_erf_bind_through_pe_iat(self):
+        for mode, expected_errno in (("normal", 0), ("pole", 34), ("domain", 33)):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "math-domain.exe"
+                operands = [
+                    (math.e, 0., False), (1., 0., True), (32., 0., False), (.5, 0., True),
+                    (100., 0., True), (-7., 4., False), (7., 4., True), (7., 4., True), (1., 0., True),
+                ]
+                expected = [1., 0., 5., -1., 2., -3., 3., -1., math.erf(1.)]
+                if mode == "pole":
+                    operands[0] = (-0., 0., False)
+                    expected[0] = -math.inf
+                elif mode == "domain":
+                    operands[0] = (-1., 0., False)
+                    operands[5] = (7., 0., False)
+                    expected[0] = expected[5] = math.nan
+                imports = (*CRT_LOG_REMAINDER_SYMBOLS, CRT_SYMBOLS[2])
+                path.write_bytes(make_math_fixture(imports, operands))
+                image, mapped = map_image(path)
+                check_code_targets(image, image.entry)
+                exports = win32_bindings(self.library.riko_win32_export, crt=True)
+                bindings = resolve_imports(image.imports, exports)
+                callbacks = (ctypes.c_size_t * 0)()
+                with load_fixture(image, mapped, lambda address: patch_image(mapped, image, address, bindings)) as base:
+                    rc = self.library.riko_start_mapped_fixture(
+                        base, image.entry, callbacks, 0, FILE_HOST(), 0x2000, 0xa00,
+                    )
+                    self.assertEqual(rc, expected_errno)
+                    for index, (want, (_, _, single)) in enumerate(zip(expected, operands)):
+                        fmt = "<f" if single else "<d"
+                        got, = struct.unpack(fmt, ctypes.string_at(base + 0x2340 + 8 * index, struct.calcsize(fmt)))
+                        if math.isnan(want):
+                            self.assertTrue(math.isnan(got))
+                        else:
+                            self.assertAlmostEqual(got, want, places=6 if single else 14)
 
     def test_library_attach_precedes_exe_and_dependency_failure_stops_entry(self):
         for failure in (False, True):

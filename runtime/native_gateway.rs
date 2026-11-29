@@ -162,10 +162,10 @@ pub extern "C" fn riko_win32_export(id: u32) -> usize {
         7..=11 => native_files::address(id),
         24..=25 | 28 => native_vmem::address(id),
         26..=27 => native_xmem::address(id),
-        30..=36 => native_crt::address(id),
+        30..=36 | 84..=86 => native_crt::address(id),
         37 => native_unwind::address(),
         38..=40 => native_modules::address(id),
-        41..=54 => native_math::address(id),
+        41..=54 | 128..=151 => native_math::address(id),
         57..=63 => native_process::address(id),
         64..=72 => native_ctype::address(id),
         73..=83 => native_sync::address(id),
@@ -445,7 +445,7 @@ pub unsafe extern "C" fn riko_start_static_tls_fixture(
     writable_size: usize,
 ) -> u32 {
     unsafe {
-        native_static_tls::execute(template, size, slot, alignment, || {
+        native_static_tls::execute(&[native_static_tls::TlsInput { template, size, slot, alignment }], || {
             riko_start_mapped_fixture(
                 base,
                 entry,
@@ -457,6 +457,103 @@ pub unsafe extern "C" fn riko_start_static_tls_fixture(
             )
         })
     }
+}
+
+/// # Safety
+/// The chain and templates must be live, sealed fixtures. Each module's
+/// relocated TLS index must already match the corresponding input slot.
+#[cfg(target_os = "linux")]
+#[no_mangle]
+pub unsafe extern "C" fn riko_start_static_tls_chain_fixture(
+    base: usize,
+    entry: usize,
+    callbacks: *const usize,
+    count: usize,
+    files: Option<native_host::HostCall>,
+    writable_rva: usize,
+    writable_size: usize,
+    libraries: *const ModuleInitializer,
+    library_count: usize,
+    tls: *const native_static_tls::TlsInput,
+    tls_count: usize,
+) -> u32 {
+    if tls.is_null() || tls_count > 65 {
+        return 0x8007_0057;
+    }
+    unsafe {
+        native_static_tls::execute(std::slice::from_raw_parts(tls, tls_count), || {
+            riko_start_chain_fixture(
+                base, entry, callbacks, count, files, writable_rva, writable_size,
+                libraries, library_count,
+            )
+        })
+    }
+}
+
+#[repr(C)]
+pub struct CrtImage {
+    code_rva: usize,
+    code_size: usize,
+    table_rva: usize,
+    table_size: usize,
+}
+
+impl CrtImage {
+    fn ranges(&self, base: usize) -> Option<native_crt::ImageRanges> {
+        let range = |rva: usize, size: usize| {
+            let begin = base.checked_add(rva)?;
+            Some((begin, begin.checked_add(size)?))
+        };
+        if base == 0 || self.code_size == 0 {
+            return None;
+        }
+        Some(native_crt::ImageRanges {
+            code: range(self.code_rva, self.code_size)?,
+            table: range(self.table_rva, self.table_size)?,
+        })
+    }
+}
+
+/// # Safety
+/// Only for sealed synthetic mappings. Ranges must point to live executable
+/// code and readable initializer tables. The array describes the EXE first,
+/// followed by DLLs in the same order as libraries.
+#[no_mangle]
+pub unsafe extern "C" fn riko_start_crt_chain_fixture(
+    base: usize,
+    entry: usize,
+    callbacks: *const usize,
+    count: usize,
+    files: Option<native_host::HostCall>,
+    writable_rva: usize,
+    writable_size: usize,
+    libraries: *const ModuleInitializer,
+    library_count: usize,
+    images: *const CrtImage,
+) -> u32 {
+    if libraries.is_null() || images.is_null() || library_count > 64 {
+        return 0x8007_0057;
+    }
+    let libraries_input = unsafe { std::slice::from_raw_parts(libraries, library_count) };
+    let images = unsafe { std::slice::from_raw_parts(images, library_count + 1) };
+    let bases = std::iter::once(base).chain(libraries_input.iter().map(|module| module.base));
+    let Some(ranges) = images.iter().zip(bases).map(|(image, base)| image.ranges(base)).collect()
+    else {
+        return 0x8007_0057;
+    };
+    native_crt::with_images(ranges, || unsafe {
+        riko_start_chain_fixture(
+            base,
+            entry,
+            callbacks,
+            count,
+            files,
+            writable_rva,
+            writable_size,
+            libraries,
+            library_count,
+        )
+    })
 }
 
 /// # Safety
@@ -473,19 +570,11 @@ pub unsafe extern "C" fn riko_start_crt_fixture(
     writable_rva: usize,
     writable_size: usize,
 ) -> u32 {
-    fn range(base: usize, rva: usize, size: usize) -> Option<(usize, usize)> {
-        let first = base.checked_add(rva)?;
-        Some((first, first.checked_add(size)?))
-    }
-    let (Some(code), Some(table)) = (
-        range(base, code_rva, code_size),
-        range(base, table_rva, table_size),
-    ) else {
-        return 0x8007_0057;
-    };
-    native_crt::with_image(code, table, || unsafe {
-        let no_callbacks = [];
-        riko_start_mapped_fixture(
+    let image = CrtImage { code_rva, code_size, table_rva, table_size };
+    let no_callbacks = [];
+    let no_libraries = [];
+    unsafe {
+        riko_start_crt_chain_fixture(
             base,
             entry,
             no_callbacks.as_ptr(),
@@ -493,8 +582,11 @@ pub unsafe extern "C" fn riko_start_crt_fixture(
             None,
             writable_rva,
             writable_size,
+            no_libraries.as_ptr(),
+            0,
+            &image,
         )
-    })
+    }
 }
 
 /// # Safety

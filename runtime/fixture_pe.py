@@ -443,6 +443,57 @@ def _crt_entry(emit, relative, call):
     emit("31 c0 48 83 c4 28 c3")
 
 
+def make_crt_exit_fixture(imports, *, library=False):
+    def entry(emit, relative, call):
+        def invoke(name, result, table=0x2320, callback=None):
+            relative("48 8d 0d", table)
+            if callback is not None:
+                relative("48 8d 15", callback)
+            call(name)
+            relative("89 05", result)
+
+        emit("48 83 ec 28")
+        initialize = "_initialize_onexit_table"
+        register = "_register_onexit_function"
+        execute = "_execute_onexit_table"
+        if library:
+            emit("83 fa 01")  # DllMain reason.
+            relative("0f 85", 0x1090)
+            invoke(initialize, 0x2358)
+            invoke(register, 0x2360, callback=0x1200)
+            emit("b8 01 00 00 00 48 83 c4 28 c3")  # TRUE.
+            # The attach branch occupies 68 bytes from the 0x1040 entry.
+            emit("90 " * (0x50 - 68))
+            invoke(execute, 0x236c)
+            emit("b8 01 00 00 00 48 83 c4 28 c3")
+            return
+
+        invoke(register, 0x2350, callback=0x1200)
+        invoke(initialize, 0x2354, table=0x3000)
+        invoke(initialize, 0x2358)
+        invoke(register, 0x235c, callback=0x2000)
+        invoke(register, 0x2360, callback=0x1200)
+        invoke(initialize, 0x2364)
+        invoke(register, 0x2368, callback=0x1220)
+        invoke(execute, 0x236c)
+        invoke(execute, 0x2370)
+        invoke(initialize, 0x2374)
+        invoke(execute, 0x2378)
+        emit("31 c0 48 83 c4 28 c3")
+
+    data = bytearray(_make_extended_fixture(imports, b"", entry, text_size=0x400))
+    if library:
+        data[0x97] |= 0x20  # IMAGE_FILE_DLL.
+    for rva, digit in ((0x1200, 1), (0x1220, 2)):
+        # Append the callback ordinal to the decimal result.
+        code = b"\x8b\x05" + struct.pack("<i", 0x2340 - (rva + 6))
+        code += bytes.fromhex("6b c0 0a 83 c0") + bytes((digit,))
+        code += b"\x89\x05" + struct.pack("<i", 0x2340 - (rva + 18)) + b"\xc3"
+        offset = rva - 0x1000 + 0x200
+        data[offset:offset + len(code)] = code
+    return bytes(data)
+
+
 def make_unwind_fixture(imports, *, unsorted=False):
     records = [(0x1000, 0x100a, 0x3018), (0x1040, 0x1140, 0x3018)]
     if unsorted:

@@ -1,5 +1,5 @@
 """Reconstruct one AMD64 Windows frame from version-1 unwind data and a stack snapshot."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from struct import unpack_from
 
 
@@ -27,10 +27,11 @@ class Caller:
     rip: int
     rsp: int
     registers: dict[int, int]
+    xmm: dict[int, bytes] = field(default_factory=dict)
 
 
 def decode_unwind_info(data):
-    """Decode V1 integer operations. Reject chained or handler-bearing recipes."""
+    """Decode V1 integer and XMM save operations. Reject chained or handler-bearing recipes."""
     if len(data) < 4:
         raise ValueError("Truncated AMD64 unwind header")
     version_flags, prologue, slots, frame = data[:4]
@@ -59,24 +60,29 @@ def decode_unwind_info(data):
             if info not in NONVOLATILE:
                 raise ValueError("Invalid saved AMD64 register")
             register = info
+        if kind in (8, 9):
+            if not 6 <= info <= 15:
+                raise ValueError("Invalid nonvolatile XMM register")
+            register = info
         if kind == 2:
             size = (info + 1) * 8
         elif kind == 3 and (info or not frame_register):
             raise ValueError("Invalid AMD64 frame operation")
-        elif kind not in (0, 1, 2, 3, 4, 5):
+        elif kind not in (0, 1, 2, 3, 4, 5, 8, 9):
             raise ValueError(f"Unsupported AMD64 unwind operation {kind}")
 
         if kind == 1 and info not in (0, 1):
             raise ValueError("Invalid AMD64 allocation form")
-        if kind in (1, 4, 5):
-            wide = kind == 5 or (kind == 1 and info == 1)
+        if kind in (1, 4, 5, 8, 9):
+            wide = kind in (5, 9) or (kind == 1 and info == 1)
             extra_slots = 2 if wide else 1
             if index + extra_slots > slots:
                 raise ValueError("Truncated AMD64 unwind operand")
             size, = unpack_from("<I" if wide else "<H", data, 4 + 2 * index)
+            alignment = 16 if kind in (8, 9) else 8
             if not wide:
-                size *= 8
-            if size % 8 or (kind == 1 and not size):
+                size *= alignment
+            if size % alignment or (kind == 1 and not size):
                 raise ValueError("Invalid AMD64 unwind stack size")
             index += extra_slots
         operations.append(Operation(offset, kind, register, size))
@@ -89,29 +95,29 @@ def _stack_reader(stack_base, stack, rsp):
     if not 0 <= stack_base <= rsp <= MAX_ADDRESS or stack_base + len(stack) > MAX_ADDRESS + 1:
         raise ValueError("Invalid AMD64 stack span")
 
-    def read_word(address):
+    def read(address, size):
         offset = address - stack_base
-        if not 0 <= offset <= len(stack) - 8:
+        if not 0 <= offset <= len(stack) - size:
             raise ValueError("Unwind address is outside the stack snapshot")
-        return unpack_from("<Q", stack, offset)[0]
+        return bytes(stack[offset:offset + size])
 
-    return read_word
+    return read
 
 
-def _restore_return(read_word, rsp, registers):
-    rip = read_word(rsp)
+def _restore_return(read, rsp, registers, xmm):
+    rip = int.from_bytes(read(rsp, 8), "little")
     if rsp > MAX_ADDRESS - 8:
         raise ValueError("Caller stack pointer overflows AMD64")
-    return Caller(rip, rsp + 8, registers)
+    return Caller(rip, rsp + 8, registers, xmm)
 
 
-def unwind_epilogue(code, *, rsp, registers, stack_base, stack):
+def unwind_epilogue(code, *, rsp, registers, stack_base, stack, xmm=None):
     """Advance from a known AMD64 epilogue instruction through ADD, POP and RET.
 
     The caller passes only bytes in the current function. Frame-pointer LEA
     and tail-jump forms are rejected until their operands are modeled.
     """
-    read_word = _stack_reader(stack_base, stack, rsp)
+    read = _stack_reader(stack_base, stack, rsp)
     index = 0
     if code[:3] in (b"\x48\x83\xc4", b"\x48\x81\xc4"):
         length = 1 if code[1] == 0x83 else 4
@@ -124,13 +130,14 @@ def unwind_epilogue(code, *, rsp, registers, stack_base, stack):
         rsp += adjustment
 
     restored = dict(registers)
+    restored_xmm = dict(xmm or {})
     for _ in range(len(NONVOLATILE) + 1):
         if index >= len(code):
             break
         opcode = code[index]
         index += 1
         if opcode == 0xc3:
-            return _restore_return(read_word, rsp, restored)
+            return _restore_return(read, rsp, restored, restored_xmm)
         extended = opcode == 0x41
         if extended and index < len(code):
             opcode = code[index]
@@ -138,12 +145,12 @@ def unwind_epilogue(code, *, rsp, registers, stack_base, stack):
         register = opcode - 0x58 + (8 if extended else 0)
         if not 0x58 <= opcode <= 0x5f or register not in NONVOLATILE:
             break
-        restored[register] = read_word(rsp)
+        restored[register] = int.from_bytes(read(rsp, 8), "little")
         rsp += 8
     raise ValueError("Unsupported or truncated AMD64 epilogue")
 
 
-def unwind_prologue_or_body(recipe, *, pc_offset, rsp, registers, stack_base, stack):
+def unwind_prologue_or_body(recipe, *, pc_offset, rsp, registers, stack_base, stack, xmm=None):
     """Apply completed prologue operations and restore the caller PC from owned bytes.
 
     pc_offset must identify a prologue or body instruction. Epilogue decoding,
@@ -151,9 +158,10 @@ def unwind_prologue_or_body(recipe, *, pc_offset, rsp, registers, stack_base, st
     """
     if not 0 <= pc_offset <= 0xffffffff:
         raise ValueError("Invalid AMD64 unwind input")
-    read_word = _stack_reader(stack_base, stack, rsp)
+    read = _stack_reader(stack_base, stack, rsp)
 
     restored = dict(registers)
+    restored_xmm = dict(xmm or {})
     active = tuple(op for op in recipe.operations if op.offset <= pc_offset)
     frame = rsp
     if any(op.kind == 3 for op in active):
@@ -162,12 +170,14 @@ def unwind_prologue_or_body(recipe, *, pc_offset, rsp, registers, stack_base, st
         frame = restored[recipe.frame_register] - recipe.frame_offset
     for op in active:
         if op.kind == 0:
-            restored[op.register] = read_word(rsp)
+            restored[op.register] = int.from_bytes(read(rsp, 8), "little")
             rsp += 8
         elif op.kind in (1, 2):
             rsp += op.size
         elif op.kind == 3:
             rsp = frame
         elif op.kind in (4, 5):
-            restored[op.register] = read_word(frame + op.size)
-    return _restore_return(read_word, rsp, restored)
+            restored[op.register] = int.from_bytes(read(frame + op.size, 8), "little")
+        elif op.kind in (8, 9):
+            restored_xmm[op.register] = read(frame + op.size, 16)
+    return _restore_return(read, rsp, restored, restored_xmm)

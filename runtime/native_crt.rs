@@ -1,38 +1,41 @@
 //! Native UCRT startup and allocator subset.
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 
-use super::native_thread;
+use super::{native_thread, native_win32};
 
 const EINVAL: i32 = 22;
 const ENOMEM: i32 = 12;
 const MAX_INITIALIZERS: usize = 4096;
 
 #[derive(Clone, Copy)]
-struct ImageRanges {
-    code: (usize, usize),
-    table: (usize, usize),
+pub struct ImageRanges {
+    pub code: (usize, usize),
+    pub table: (usize, usize),
 }
 
 thread_local! {
     static ERRNO: Cell<i32> = const { Cell::new(0) };
-    static IMAGE: Cell<Option<ImageRanges>> = const { Cell::new(None) };
+    static IMAGES: RefCell<Vec<ImageRanges>> = const { RefCell::new(Vec::new()) };
+    static EXIT_TABLES: RefCell<Option<HashMap<usize, Vec<usize>>>> = const { RefCell::new(None) };
     static INVALID_TABLE: Cell<bool> = const { Cell::new(false) };
 }
 
-struct Restore(Option<ImageRanges>, bool);
+struct Restore(Vec<ImageRanges>, bool, Option<HashMap<usize, Vec<usize>>>);
 
 impl Drop for Restore {
     fn drop(&mut self) {
-        IMAGE.with(|image| image.set(self.0));
+        IMAGES.with(|images| images.replace(std::mem::take(&mut self.0)));
         INVALID_TABLE.with(|fault| fault.set(self.1));
+        EXIT_TABLES.with(|tables| tables.replace(self.2.take()));
     }
 }
 
-pub fn with_image(code: (usize, usize), table: (usize, usize), run: impl FnOnce() -> u32) -> u32 {
-    let image = ImageRanges { code, table };
+pub fn with_images(images: Vec<ImageRanges>, run: impl FnOnce() -> u32) -> u32 {
     let _restore = Restore(
-        IMAGE.with(|active| active.replace(Some(image))),
+        IMAGES.with(|active| active.replace(images)),
         INVALID_TABLE.with(|fault| fault.replace(false)),
+        EXIT_TABLES.with(|tables| tables.replace(Some(HashMap::new()))),
     );
     let result = run();
     if INVALID_TABLE.with(Cell::get) {
@@ -108,16 +111,17 @@ extern "win64" fn realloc(address: usize, size: usize) -> usize {
 }
 
 fn initializer_table(first: usize, end: usize) -> Option<Vec<usize>> {
-    let image = IMAGE.with(Cell::get)?;
     let bytes = end.checked_sub(first)?;
-    if first % 8 != 0
-        || bytes % 8 != 0
-        || bytes / 8 > MAX_INITIALIZERS
-        || first < image.table.0
-        || end > image.table.1
-    {
+    if first % 8 != 0 || bytes % 8 != 0 || bytes / 8 > MAX_INITIALIZERS {
         return None;
     }
+    let image = IMAGES.with(|images| {
+        images
+            .borrow()
+            .iter()
+            .copied()
+            .find(|image| first >= image.table.0 && end <= image.table.1)
+    })?;
     let entries = unsafe { std::slice::from_raw_parts(first as *const usize, bytes / 8) };
     if entries
         .iter()
@@ -161,6 +165,76 @@ extern "win64" fn initterm(first: usize, end: usize) {
     }
 }
 
+fn valid_exit_table(address: usize) -> bool {
+    address % std::mem::align_of::<usize>() == 0
+        && native_win32::writable(address, 3 * std::mem::size_of::<usize>())
+}
+
+extern "win64" fn initialize_onexit_table(table: usize) -> i32 {
+    if !valid_exit_table(table) {
+        return -1;
+    }
+    EXIT_TABLES.with(|tables| {
+        let mut active = tables.borrow_mut();
+        let Some(tables) = active.as_mut() else {
+            return -1;
+        };
+        if tables.contains_key(&table) {
+            return 0;
+        }
+        if tables.len() >= MAX_INITIALIZERS || tables.try_reserve(1).is_err() {
+            return -1;
+        }
+        // The Win64 CRT table is opaque to the guest. Own its callbacks in this scope.
+        unsafe { (table as *mut [usize; 3]).write([0; 3]) };
+        tables.insert(table, Vec::new());
+        0
+    })
+}
+
+extern "win64" fn register_onexit_function(table: usize, callback: usize) -> i32 {
+    if !valid_exit_table(table)
+        || !IMAGES.with(|images| {
+            images
+                .borrow()
+                .iter()
+                .any(|image| (image.code.0..image.code.1).contains(&callback))
+        })
+    {
+        return -1;
+    }
+    EXIT_TABLES.with(|tables| {
+        let mut active = tables.borrow_mut();
+        let Some(entries) = active.as_mut().and_then(|tables| tables.get_mut(&table)) else {
+            return -1;
+        };
+        if entries.len() >= MAX_INITIALIZERS || entries.try_reserve(1).is_err() {
+            return -1;
+        }
+        entries.push(callback);
+        0
+    })
+}
+
+extern "win64" fn execute_onexit_table(table: usize) -> i32 {
+    if !valid_exit_table(table) {
+        return -1;
+    }
+    let entries = EXIT_TABLES.with(|tables| {
+        tables
+            .borrow_mut()
+            .as_mut()
+            .and_then(|tables| tables.remove(&table))
+    });
+    let Some(entries) = entries else { return -1 };
+    // Release the table borrow before entering guest code.
+    for address in entries.into_iter().rev() {
+        let callback: extern "win64" fn() -> i32 = unsafe { std::mem::transmute(address) };
+        callback();
+    }
+    0
+}
+
 pub fn address(id: u32) -> usize {
     match id {
         30 => initterm_e as extern "win64" fn(usize, usize) -> i32 as usize,
@@ -170,6 +244,9 @@ pub fn address(id: u32) -> usize {
         34 => calloc as extern "win64" fn(usize, usize) -> usize as usize,
         35 => realloc as extern "win64" fn(usize, usize) -> usize as usize,
         36 => free as extern "win64" fn(usize) as usize,
+        84 => initialize_onexit_table as extern "win64" fn(usize) -> i32 as usize,
+        85 => register_onexit_function as extern "win64" fn(usize, usize) -> i32 as usize,
+        86 => execute_onexit_table as extern "win64" fn(usize) -> i32 as usize,
         _ => 0,
     }
 }

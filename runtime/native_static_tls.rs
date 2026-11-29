@@ -18,30 +18,26 @@ const _: () = {
     assert!(std::mem::offset_of!(Teb, tls_vector) == 0x58);
 };
 
-struct StaticTls {
-    block: NonNull<u8>,
+struct Block {
+    address: NonNull<u8>,
     layout: Layout,
-    // GS and the TEB point into these allocations. Their addresses stay stable.
+}
+
+impl Drop for Block {
+    fn drop(&mut self) {
+        unsafe { dealloc(self.address.as_ptr(), self.layout) };
+    }
+}
+
+struct StaticTls {
     teb: Box<Teb>,
-    _vector: Box<[usize]>,
+    vector: Box<[usize]>,
+    blocks: Vec<Block>,
 }
 
 impl StaticTls {
-    fn new(template: &[u8], slot: usize, alignment: usize) -> Option<Self> {
-        if slot >= MAX_SLOTS || template.len() > MAX_TEMPLATE || alignment > 8192 {
-            return None;
-        }
-        let layout = Layout::from_size_align(template.len().max(1), alignment).ok()?;
-        let block = NonNull::new(unsafe { alloc(layout) })?;
-        unsafe {
-            if template.is_empty() {
-                block.as_ptr().write(0);
-            } else {
-                std::ptr::copy_nonoverlapping(template.as_ptr(), block.as_ptr(), template.len());
-            }
-        }
-        let mut vector = vec![0; slot + 1].into_boxed_slice();
-        vector[slot] = block.as_ptr() as usize;
+    fn new() -> Self {
+        let vector = vec![0; MAX_SLOTS].into_boxed_slice();
         let mut teb = Box::new(Teb {
             prefix: [0; 6],
             self_address: 0,
@@ -49,22 +45,41 @@ impl StaticTls {
             tls_vector: vector.as_ptr() as usize,
         });
         teb.self_address = std::ptr::from_ref(teb.as_ref()) as usize;
-        Some(Self {
-            block,
-            layout,
+        Self {
             teb,
-            _vector: vector,
-        })
+            vector: vector,
+            blocks: Vec::new(),
+        }
+    }
+
+    fn install(&mut self, template: &[u8], slot: usize, alignment: usize) -> Option<()> {
+        if *self.vector.get(slot)? != 0 || alignment > 8192 {
+            return None;
+        }
+        let layout = Layout::from_size_align(template.len().max(1), alignment).ok()?;
+        let total = self
+            .blocks
+            .iter()
+            .map(|block| block.layout.size())
+            .sum::<usize>();
+        if layout.size() > MAX_TEMPLATE - total {
+            return None;
+        }
+        let address = NonNull::new(unsafe { alloc(layout) })?;
+        unsafe {
+            if template.is_empty() {
+                address.as_ptr().write(0);
+            } else {
+                std::ptr::copy_nonoverlapping(template.as_ptr(), address.as_ptr(), template.len());
+            }
+        }
+        self.blocks.push(Block { address, layout });
+        self.vector[slot] = address.as_ptr() as usize;
+        Some(())
     }
 
     fn gs_base(&self) -> usize {
         self.teb.self_address
-    }
-}
-
-impl Drop for StaticTls {
-    fn drop(&mut self) {
-        unsafe { dealloc(self.block.as_ptr(), self.layout) };
     }
 }
 
@@ -139,22 +154,29 @@ mod linux {
     }
 }
 
-/// The caller supplies a readable, prepared and relocated PE TLS template.
+/// Prepared and relocated PE TLS template, including zero fill.
 #[cfg(target_os = "linux")]
-pub unsafe fn execute(
-    template: *const u8,
-    size: usize,
-    slot: usize,
-    alignment: usize,
-    run: impl FnOnce() -> u32,
-) -> u32 {
-    if template.is_null() || size > MAX_TEMPLATE || slot >= MAX_SLOTS {
-        return 0x8007_0057;
+#[repr(C)]
+pub struct TlsInput {
+    pub template: *const u8,
+    pub size: usize,
+    pub slot: usize,
+    pub alignment: usize,
+}
+
+/// All input templates must be readable for their indicated size.
+#[cfg(target_os = "linux")]
+pub unsafe fn execute(inputs: &[TlsInput], run: impl FnOnce() -> u32) -> u32 {
+    let mut tls = StaticTls::new();
+    for input in inputs {
+        if input.template.is_null() || input.size > MAX_TEMPLATE {
+            return 0x8007_0057;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(input.template, input.size) };
+        if tls.install(bytes, input.slot, input.alignment).is_none() {
+            return 0x8007_0057;
+        }
     }
-    let bytes = unsafe { std::slice::from_raw_parts(template, size) };
-    let Some(tls) = StaticTls::new(bytes, slot, alignment) else {
-        return 0x8007_0057;
-    };
     linux::with_gs(tls, run).unwrap_or_else(|error| {
         let errno = error
             .raw_os_error()
@@ -165,30 +187,34 @@ pub unsafe fn execute(
 
 pub fn probe() -> bool {
     let template = b"seed\0\0";
-    let (Some(first), Some(second)) = (
-        StaticTls::new(template, 9, 64),
-        StaticTls::new(template, 9, 64),
-    ) else {
+    let mut first = StaticTls::new();
+    let mut second = StaticTls::new();
+    if first.install(template, 9, 64).is_none()
+        || first.install(b"dll", 1, 16).is_none()
+        || second.install(template, 9, 64).is_none()
+    {
         return false;
-    };
-    let tls_at = |tls: &StaticTls| {
+    }
+    let tls_at = |tls: &StaticTls, slot: usize| {
         let teb = tls.gs_base() as *const u8;
         let vector = unsafe { teb.add(0x58).cast::<*const *mut u8>().read() };
-        unsafe { vector.add(9).read() }
+        unsafe { vector.add(slot).read() }
     };
-    let a = tls_at(&first);
-    let b = tls_at(&second);
-    if a == b || a as usize % 64 != 0 || b as usize % 64 != 0 {
+    let a = tls_at(&first, 9);
+    let b = tls_at(&second, 9);
+    let dll = tls_at(&first, 1);
+    if a == b || a as usize % 64 != 0 || b as usize % 64 != 0 || dll as usize % 16 != 0 {
         return false;
     }
-    unsafe {
-        a.add(4).write(3);
-    }
+    unsafe { a.add(4).write(3) };
     let isolated = unsafe {
         std::slice::from_raw_parts(a, 6) == b"seed\x03\0"
             && std::slice::from_raw_parts(b, 6) == template
+            && std::slice::from_raw_parts(dll, 3) == b"dll"
+            && tls_at(&second, 1).is_null()
     };
     isolated
-        && StaticTls::new(template, MAX_SLOTS, 64).is_none()
-        && StaticTls::new(template, 9, 3).is_none()
+        && first.install(template, 9, 64).is_none()
+        && first.install(template, MAX_SLOTS, 64).is_none()
+        && first.install(template, 8, 3).is_none()
 }

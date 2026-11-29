@@ -168,7 +168,7 @@ pub extern "C" fn riko_win32_export(id: u32) -> usize {
         41..=54 | 128..=151 => native_math::address(id),
         57..=63 => native_process::address(id),
         64..=72 => native_ctype::address(id),
-        73..=83 => native_sync::address(id),
+        73..=83 | 111..=118 => native_sync::address(id),
         _ => native_thread::address(id),
     }
 }

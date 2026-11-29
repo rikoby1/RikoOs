@@ -2,7 +2,7 @@
 use std::{
     alloc::{alloc, alloc_zeroed, dealloc, realloc, Layout},
     cell::RefCell,
-    collections::HashMap,
+    collections::BTreeMap,
 };
 
 use super::native_win32::set_last_error;
@@ -28,9 +28,11 @@ enum HeapOwner {
     Crt,
 }
 
+type HeapIndex = BTreeMap<usize, (Layout, HeapOwner)>;
+
 struct GuestThread {
     tls: [Option<usize>; TLS_SLOTS],
-    heap: HashMap<usize, (Layout, HeapOwner)>,
+    heap: HeapIndex,
     heap_bytes: usize,
 }
 
@@ -55,7 +57,7 @@ impl Drop for Restore {
 pub fn scope<T>(run: impl FnOnce() -> T) -> T {
     let state = GuestThread {
         tls: [None; TLS_SLOTS],
-        heap: HashMap::new(),
+        heap: HeapIndex::new(),
         heap_bytes: 0,
     };
     let _restore = Restore(ACTIVE.with(|active| active.replace(Some(state))));
@@ -133,10 +135,7 @@ extern "win64" fn heap_alloc(heap: usize, flags: u32, size: usize) -> usize {
 fn allocate(size: usize, zeroed: bool, owner: HeapOwner) -> usize {
     let size = size.max(1);
     with_state(0, |state| {
-        if size > MAX_HEAP_BYTES - state.heap_bytes
-            || state.heap.len() >= MAX_HEAP_BLOCKS
-            || state.heap.try_reserve(1).is_err()
-        {
+        if size > MAX_HEAP_BYTES - state.heap_bytes || state.heap.len() >= MAX_HEAP_BLOCKS {
             return 0;
         }
         let layout = Layout::from_size_align(size, 16).unwrap();
@@ -210,14 +209,23 @@ pub fn resize_crt(address: usize, size: usize) -> Result<usize, i32> {
     })
 }
 
+fn contains_span(heap: &HeapIndex, begin: usize, end: usize) -> bool {
+    begin <= end
+        && heap
+            .range(..=begin)
+            .next_back()
+            .is_some_and(|(&base, (layout, _))| {
+                base.checked_add(layout.size())
+                    .is_some_and(|limit| end <= limit)
+            })
+}
+
 pub fn heap_contains(begin: usize, end: usize) -> bool {
     ACTIVE.with(|state| {
-        state.borrow().as_ref().is_some_and(|state| {
-            state
-                .heap
-                .iter()
-                .any(|(&base, (layout, _))| begin >= base && end <= base + layout.size())
-        })
+        state
+            .borrow()
+            .as_ref()
+            .is_some_and(|state| contains_span(&state.heap, begin, end))
     })
 }
 
@@ -284,4 +292,71 @@ pub fn probe() -> bool {
         && heap_free(heap, 0, block) == 1
         && heap_free(heap, 0, block) == 0
         && !heap_contains(block, block + 16)
+}
+
+#[cfg(test)]
+mod heap_index_tests {
+    use super::*;
+
+    #[test]
+    fn finds_only_one_owned_block_after_removal_and_reuse() {
+        let layout = Layout::from_size_align(16, 16).unwrap();
+        let mut heap = HeapIndex::from([
+            (64, (layout, HeapOwner::Crt)),
+            (96, (layout, HeapOwner::XboxDefault)),
+        ]);
+        assert!(contains_span(&heap, 79, 80));
+        assert!(!contains_span(&heap, 79, 81));
+        assert!(!contains_span(&heap, 72, 113));
+        assert!(!contains_span(&heap, 88, 89));
+        assert!(contains_span(&heap, 96, 112));
+        assert!(!contains_span(&heap, 100, 99));
+        heap.remove(&96);
+        assert!(!contains_span(&heap, 96, 112));
+        heap.insert(
+            96,
+            (Layout::from_size_align(8, 16).unwrap(), HeapOwner::Win32),
+        );
+        assert!(contains_span(&heap, 96, 104));
+        assert!(!contains_span(&heap, 96, 112));
+    }
+
+    #[test]
+    #[ignore = "135,000-record timed synthetic metadata benchmark"]
+    fn benchmark_heap_index_135k() {
+        use std::{collections::HashMap, hint::black_box, time::Instant};
+        const RECORDS: usize = 135_000;
+        const QUERIES: usize = 8192;
+        let layout = Layout::from_size_align(48, 16).unwrap();
+        let entries = (1..=RECORDS).map(|id| (id * 64, (layout, HeapOwner::XboxDefault)));
+        let tree: HeapIndex = entries.clone().collect();
+        let linear: HashMap<_, _> = entries.collect();
+        let queries: Vec<_> = (0..QUERIES)
+            .map(|id| {
+                let base = (1 + (id * 8917) % RECORDS) * 64;
+                (base + 37, base + if id % 2 == 0 { 48 } else { 49 })
+            })
+            .collect();
+        let compare = |contains: &dyn Fn(usize, usize) -> bool| {
+            let start = Instant::now();
+            let results: Vec<_> = queries
+                .iter()
+                .map(|&(begin, end)| black_box(contains(black_box(begin), black_box(end))))
+                .collect();
+            (start.elapsed(), results)
+        };
+        let (baseline, expected) = compare(&|begin, end| {
+            linear
+                .iter()
+                .any(|(&base, (layout, _))| begin >= base && end <= base + layout.size())
+        });
+        let (indexed, actual) = compare(&|begin, end| contains_span(&tree, begin, end));
+        assert_eq!(actual, expected);
+        assert_eq!(actual.iter().filter(|&&found| found).count(), QUERIES / 2);
+        println!(
+            "records={RECORDS} queries={QUERIES} hash_scan_ns={} btree_ns={}",
+            baseline.as_nanos(),
+            indexed.as_nanos()
+        );
+    }
 }

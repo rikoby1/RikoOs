@@ -27,6 +27,7 @@ class PageMemory:
         with self._lock:
             if not 0 < count <= self.max_reserved - len(self._pages):
                 raise MemoryError("Physical page reservation limit exceeded")
+            # IDs increase monotonically. Explicit debug mappings can occupy future IDs.
             ids = []
             cursor = self._next_page
             for _ in range(count):
@@ -34,9 +35,16 @@ class PageMemory:
                     cursor += 1
                 ids.append(cursor)
                 cursor += 1
-            self._pages = self._pages | {page: _Page() for page in ids}
+            output = tuple(ids)
+            new_pages = {page: _Page() for page in output}
+            try:
+                self._pages.update(new_pages)
+            except MemoryError:
+                for page in output:
+                    self._pages.pop(page, None)
+                raise
             self._next_page = cursor
-            return tuple(ids)
+            return output
 
     def free(self, pages):
         with self._lock:

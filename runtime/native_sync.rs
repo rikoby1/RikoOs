@@ -21,6 +21,7 @@ type Registry = Arc<Mutex<Synchronization>>;
 struct Synchronization {
     sections: HashMap<usize, Arc<Section>>,
     conditions: HashMap<usize, Arc<Condition>>,
+    srw_locks: HashMap<usize, Arc<SrwLock>>,
 }
 
 #[derive(Default)]
@@ -44,6 +45,25 @@ struct State {
     depth: u32,
     waiters: usize,
     live: bool,
+}
+
+#[derive(Default)]
+struct SrwLock {
+    state: Mutex<SrwState>,
+    available: Condvar,
+}
+
+#[derive(Default)]
+struct SrwState {
+    writer: Option<ThreadId>,
+    readers: Vec<ThreadId>,
+    pending_writers: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SrwMode {
+    Exclusive,
+    Shared,
 }
 
 thread_local! {
@@ -90,7 +110,7 @@ extern "win64" fn initialize_ex(address: usize, spin: u32, flags: u32) -> i32 {
         return fail(INVALID_PARAMETER);
     };
     let mut resources = registry.lock().unwrap();
-    if resources.conditions.contains_key(&address) {
+    if resources.conditions.contains_key(&address) || resources.srw_locks.contains_key(&address) {
         return fail(INVALID_PARAMETER);
     }
     let entries = &mut resources.sections;
@@ -205,6 +225,7 @@ fn condition(address: usize, initialize: bool) -> Option<Arc<Condition>> {
     }
     if address % 8 != 0
         || resources.sections.contains_key(&address)
+        || resources.srw_locks.contains_key(&address)
         || !native_win32::writable(address, 8)
         || resources.conditions.len() >= MAX_SECTIONS
         || resources.conditions.try_reserve(1).is_err()
@@ -228,32 +249,19 @@ extern "win64" fn initialize_condition(address: usize) {
     }
 }
 
-extern "win64" fn sleep_condition(
-    address: usize,
-    section_address: usize,
+fn wait_condition(
+    condition: &Condition,
     milliseconds: u32,
-) -> i32 {
-    let (Some(condition), Some(lock)) = (condition(address, false), section(section_address))
-    else {
-        return fail(INVALID_PARAMETER);
-    };
-    let mut state = lock.state.lock().unwrap();
-    if !state.live || state.owner != Some(thread::current().id()) || state.depth != 1 {
-        return fail(INVALID_PARAMETER);
-    }
+    depart: impl FnOnce(),
+) -> Result<bool, u32> {
     let mut waiting = condition.waiting.lock().unwrap();
     if waiting.len() >= MAX_SECTIONS || waiting.try_reserve(1).is_err() {
-        return fail(8);
+        return Err(8);
     }
     let waiter = Arc::new(Waiter::default());
     waiting.push_back(waiter.clone());
-    // Register while still owned. A waker cannot lose the notification between
-    // releasing the critical section and waiting on this mutex.
-    state.waiters += 1;
-    state.depth = 0;
-    state.owner = None;
-    lock.available.notify_one();
-    drop(state);
+    // Register while still owning the caller's lock to avoid a lost wakeup.
+    depart();
     let pending = |_: &mut VecDeque<Arc<Waiter>>| !waiter.notified.load(Ordering::Relaxed);
     waiting = if milliseconds == u32::MAX {
         waiter.ready.wait_while(waiting, pending).unwrap()
@@ -268,17 +276,220 @@ extern "win64" fn sleep_condition(
     if !notified {
         waiting.retain(|entry| !Arc::ptr_eq(entry, &waiter));
     }
-    drop(waiting);
-    let reacquired = acquire(section_address, true) != 0;
-    lock.state.lock().unwrap().waiters -= 1;
-    if !reacquired {
-        return 0;
-    }
+    Ok(notified)
+}
+
+fn wake_result(notified: bool) -> i32 {
     if notified {
         1
     } else {
         fail(1460)
-    } // ERROR_TIMEOUT
+    } // ERROR_TIMEOUT.
+}
+
+extern "win64" fn sleep_condition(
+    address: usize,
+    section_address: usize,
+    milliseconds: u32,
+) -> i32 {
+    let (Some(condition), Some(lock)) = (condition(address, false), section(section_address))
+    else {
+        return fail(INVALID_PARAMETER);
+    };
+    let mut state = lock.state.lock().unwrap();
+    if !state.live || state.owner != Some(thread::current().id()) || state.depth != 1 {
+        return fail(INVALID_PARAMETER);
+    }
+    let notified = wait_condition(&condition, milliseconds, || {
+        state.waiters += 1;
+        state.depth = 0;
+        state.owner = None;
+        drop(state);
+        lock.available.notify_one();
+    });
+    let notified = match notified {
+        Ok(value) => value,
+        Err(code) => return fail(code),
+    };
+    let reacquired = acquire(section_address, true) != 0;
+    lock.state.lock().unwrap().waiters -= 1;
+    if reacquired {
+        wake_result(notified)
+    } else {
+        0
+    }
+}
+
+fn srw_lock(address: usize, initialize: bool) -> Option<Arc<SrwLock>> {
+    let registry = registry()?;
+    let mut resources = registry.lock().unwrap();
+    if let Some(lock) = resources.srw_locks.get(&address) {
+        return Some(lock.clone());
+    }
+    if address % 8 != 0
+        || resources.sections.contains_key(&address)
+        || resources.conditions.contains_key(&address)
+        || !native_win32::writable(address, 8)
+        || resources.srw_locks.len() >= MAX_SECTIONS
+        || resources.srw_locks.try_reserve(1).is_err()
+    {
+        return None;
+    }
+    let field = address as *mut usize;
+    if initialize {
+        unsafe { field.write(0) };
+    } else if unsafe { field.read() } != 0 {
+        return None;
+    }
+    let lock = Arc::new(SrwLock::default());
+    resources.srw_locks.insert(address, lock.clone());
+    Some(lock)
+}
+
+impl SrwState {
+    fn remove_owner(&mut self, mode: SrwMode, current: ThreadId) -> bool {
+        if mode == SrwMode::Exclusive && self.writer == Some(current) {
+            self.writer = None;
+            true
+        } else if mode == SrwMode::Shared {
+            let Some(index) = self.readers.iter().position(|&id| id == current) else {
+                return false;
+            };
+            self.readers.swap_remove(index);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl SrwLock {
+    fn acquire(&self, mode: SrwMode, blocking: bool) -> bool {
+        let current = thread::current().id();
+        let mut state = self.state.lock().unwrap();
+        if state.writer == Some(current) || state.readers.contains(&current) {
+            return false;
+        }
+        let exclusive = mode == SrwMode::Exclusive;
+        let contended = |state: &SrwState| {
+            state.writer.is_some()
+                || if exclusive {
+                    !state.readers.is_empty()
+                } else {
+                    state.pending_writers != 0
+                }
+        };
+        if contended(&state) && !blocking {
+            return false;
+        }
+        state.pending_writers += usize::from(exclusive);
+        state = self
+            .available
+            .wait_while(state, |state| contended(state))
+            .unwrap();
+        state.pending_writers -= usize::from(exclusive);
+        if exclusive {
+            state.writer = Some(current);
+        } else {
+            if state.readers.try_reserve(1).is_err() {
+                fail(8);
+                return false;
+            }
+            state.readers.push(current);
+        }
+        true
+    }
+
+    fn release(&self, mode: SrwMode) -> bool {
+        let removed = self
+            .state
+            .lock()
+            .unwrap()
+            .remove_owner(mode, thread::current().id());
+        if removed {
+            self.available.notify_all();
+        }
+        removed
+    }
+}
+
+extern "win64" fn init_srw(address: usize) {
+    if srw_lock(address, true).is_none() {
+        fail(INVALID_PARAMETER);
+    }
+}
+
+fn use_srw(address: usize, action: impl FnOnce(&SrwLock) -> bool) -> bool {
+    let Some(lock) = srw_lock(address, false) else {
+        fail(INVALID_PARAMETER);
+        return false;
+    };
+    action(&lock)
+}
+
+macro_rules! srw_exports {
+    ($acquire:ident, $try_acquire:ident, $release:ident, $mode:ident) => {
+        extern "win64" fn $acquire(address: usize) {
+            if !use_srw(address, |lock| lock.acquire(SrwMode::$mode, true)) {
+                fail(INVALID_PARAMETER);
+            }
+        }
+        extern "win64" fn $try_acquire(address: usize) -> u8 {
+            u8::from(use_srw(address, |lock| lock.acquire(SrwMode::$mode, false)))
+        }
+        extern "win64" fn $release(address: usize) {
+            if !use_srw(address, |lock| lock.release(SrwMode::$mode)) {
+                fail(288); // ERROR_NOT_OWNER.
+            }
+        }
+    };
+}
+
+srw_exports!(
+    acquire_exclusive,
+    try_exclusive,
+    release_exclusive,
+    Exclusive
+);
+srw_exports!(acquire_shared, try_shared, release_shared, Shared);
+
+extern "win64" fn sleep_srw(
+    address: usize,
+    lock_address: usize,
+    milliseconds: u32,
+    flags: u32,
+) -> i32 {
+    let mode = match flags {
+        0 => SrwMode::Exclusive,
+        1 => SrwMode::Shared,
+        _ => return fail(INVALID_PARAMETER),
+    };
+    let (Some(lock), Some(condition)) = (srw_lock(lock_address, false), condition(address, false))
+    else {
+        return fail(INVALID_PARAMETER);
+    };
+    let current = thread::current().id();
+    let mut state = lock.state.lock().unwrap();
+    let owned = match mode {
+        SrwMode::Exclusive => state.writer == Some(current),
+        SrwMode::Shared => state.readers.contains(&current),
+    };
+    if !owned {
+        return fail(INVALID_PARAMETER);
+    }
+    let notified = match wait_condition(&condition, milliseconds, || {
+        state.remove_owner(mode, current);
+        drop(state);
+        lock.available.notify_all();
+    }) {
+        Ok(value) => value,
+        Err(code) => return fail(code),
+    };
+    if lock.acquire(mode, true) {
+        wake_result(notified)
+    } else {
+        0
+    }
 }
 
 fn wake(address: usize, all: bool) {
@@ -317,6 +528,14 @@ pub fn address(id: u32) -> usize {
         81 => sleep_condition as extern "win64" fn(usize, usize, u32) -> i32 as usize,
         82 => wake_one as extern "win64" fn(usize) as usize,
         83 => wake_all as extern "win64" fn(usize) as usize,
+        111 => init_srw as extern "win64" fn(usize) as usize,
+        112 => acquire_exclusive as extern "win64" fn(usize) as usize,
+        113 => try_exclusive as extern "win64" fn(usize) -> u8 as usize,
+        114 => release_exclusive as extern "win64" fn(usize) as usize,
+        115 => acquire_shared as extern "win64" fn(usize) as usize,
+        116 => try_shared as extern "win64" fn(usize) -> u8 as usize,
+        117 => release_shared as extern "win64" fn(usize) as usize,
+        118 => sleep_srw as extern "win64" fn(usize, usize, u32, u32) -> i32 as usize,
         _ => 0,
     }
 }
@@ -403,4 +622,60 @@ pub fn probe_condition() -> bool {
         delete(lock);
         both_ready && one_woke && one_waits && other_woke && completed
     })
+}
+
+#[cfg(test)]
+mod srw_tests {
+    use super::*;
+    use std::sync::mpsc::channel;
+
+    #[test]
+    fn shared_readers_coexist_and_sleep_releases_then_reacquires() {
+        let mut objects = [0usize; 2];
+        let lock = objects.as_mut_ptr() as usize;
+        let cond = lock + 8;
+        scope(|| {
+            native_win32::with_writable(lock, cond + 8, || {
+                acquire_shared(lock);
+                let attached = registry().unwrap();
+                let reader = thread::spawn(move || {
+                    with_registry(attached, || {
+                        assert_eq!(try_shared(lock), 1);
+                        assert_eq!(try_exclusive(lock), 0);
+                        release_shared(lock);
+                    })
+                });
+                reader.join().unwrap();
+
+                let attached = registry().unwrap();
+                let (send, receive) = channel();
+                let waker = thread::spawn(move || {
+                    with_registry(attached, || {
+                        send.send(()).unwrap();
+                        acquire_exclusive(lock);
+                        wake_one(cond);
+                        release_exclusive(lock);
+                    })
+                });
+                // Create the condition before waking. The main reader still owns
+                // the lock when the writer begins to wait.
+                initialize_condition(cond);
+                receive.recv_timeout(Duration::from_secs(5)).unwrap();
+                let result = sleep_srw(cond, lock, 5000, 1);
+                let restored = srw_lock(lock, false)
+                    .unwrap()
+                    .state
+                    .lock()
+                    .unwrap()
+                    .readers
+                    .contains(&thread::current().id());
+                release_shared(lock);
+                waker.join().unwrap();
+                assert_eq!(result, 1);
+                assert!(restored);
+                assert_eq!(try_exclusive(lock), 1);
+                release_exclusive(lock);
+            })
+        });
+    }
 }

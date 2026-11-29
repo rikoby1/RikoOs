@@ -5,9 +5,10 @@ import tempfile
 import unittest
 
 from runtime.dependencies import dependency_report
-from runtime.fixture_pe import make_export_library, make_fixture
+from runtime.fixture_pe import make_export_library, make_fixture, make_unwind_fixture
 from runtime.pe_image import Import, map_image, map_library, read_image, read_library
-from runtime.startup_check import stage_image
+from runtime.native_exports import UNWIND_LOOKUP
+from runtime.startup_check import stage_image, startup_unwind
 
 
 class DependencyTests(unittest.TestCase):
@@ -80,6 +81,21 @@ class DependencyTests(unittest.TestCase):
             "unbound_iat_slots_preserved": 2,
         })
         self.assertEqual(self.exe.read_bytes(), original)
+
+    def test_startup_unwind_identifies_a_handler_and_rejects_an_unsorted_table(self):
+        self.exe.write_bytes(make_unwind_fixture((UNWIND_LOOKUP,)))
+        image, mapped = map_image(self.exe)
+        mapped[0x3018] = 0x19
+        struct.pack_into("<I", mapped, 0x301c, 0x1080)
+        report = startup_unwind(image, mapped)
+        self.assertEqual(report["entry"], {"status": "metadata_parsed", "records": 1,
+                                           "exception_handler": True, "termination_handler": True})
+        self.assertEqual(report["tls_1"], {"status": "no_runtime_function"})
+
+        self.exe.write_bytes(make_unwind_fixture((UNWIND_LOOKUP,), unsorted=True))
+        image, mapped = map_image(self.exe)
+        with self.assertRaisesRegex(ValueError, "Unsorted"):
+            startup_unwind(image, mapped)
 
     def test_staging_rejects_unrelocated_callback_tables(self):
         image, mapped = map_image(self.exe)

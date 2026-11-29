@@ -3,7 +3,7 @@ import struct
 import sys
 import unittest
 
-from runtime.amd64_unwind import decode_unwind_info, unwind_epilogue, unwind_prologue_or_body
+from runtime.amd64_unwind import decode_unwind_info, resolve_unwind_chain, unwind_epilogue, unwind_prologue_or_body
 
 
 PUSH_AND_ALLOC = bytes((1, 5, 2, 0, 5, 0x42, 1, 0x30))
@@ -71,6 +71,39 @@ class UnwindTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "outside the stack"):
             unwind_prologue_or_body(decode_unwind_info(PUSH_AND_ALLOC), pc_offset=9, rsp=0x1000,
                                     registers={}, stack_base=0x1000, stack=bytes(8))
+
+    def test_resolves_chained_handler_metadata_and_rejects_invalid_records(self):
+        image = bytearray(0x800)
+        image[0x200:0x210] = bytes((0x21, 0, 0, 0)) + struct.pack("<III", 0x400, 0x440, 0x210)
+        image[0x210:0x218] = bytes((0x19, 0, 0, 0)) + struct.pack("<I", 0x480)
+
+        def read(rva, size):
+            if not 0x200 <= rva < rva + size <= 0x220:
+                raise ValueError("unbacked fixture")
+            return image[rva:rva + size]
+
+        def executable(begin, end):
+            if not 0x400 <= begin < end <= 0x500:
+                raise ValueError("non-executable fixture")
+
+        child = (0x440, 0x470, 0x200)
+        result = resolve_unwind_chain(child, read, executable)
+        self.assertEqual((result.records, result.handler_flags, result.handler_rva, result.handler_data_rva),
+                         (2, 3, 0x480, 0x218))
+
+        cases = ((0x200, 0x29, "flags"), (0x213, 0x15, "frame differs"), (0x20c, 0x00, "Cyclic"),
+                 (0x214, 0x00, "non-executable"))
+        for rva, byte, message in cases:
+            with self.subTest(message=message):
+                original = image[rva]
+                image[rva] = byte
+                if rva == 0x214:
+                    image[0x215] = 0
+                with self.assertRaisesRegex(ValueError, message):
+                    resolve_unwind_chain(child, read, executable)
+                image[rva] = original
+                if rva == 0x214:
+                    image[0x215] = 4
 
     @unittest.skipUnless(sys.platform == "win32" and ctypes.sizeof(ctypes.c_void_p) == 8,
                          "Windows AMD64 unwind reference required")

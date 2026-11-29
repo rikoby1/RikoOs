@@ -17,10 +17,17 @@ add_custom_command(OUTPUT "${negative_frag}" "${negative_dir}/scene.vert.spv"
     COMMAND "${GLSLC}" --target-env=vulkan1.1 "${CMAKE_CURRENT_SOURCE_DIR}/wrong.frag" -o "${negative_frag}"
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/wrong.frag" "${CMAKE_CURRENT_BINARY_DIR}/scene.vert.spv" VERBATIM)
 list(APPEND modules "${negative_frag}")
+set(wave_source "${CMAKE_CURRENT_SOURCE_DIR}/wave64_probe.comp")
+set(wave_module "${CMAKE_CURRENT_BINARY_DIR}/wave64_probe.comp.spv")
+add_custom_command(OUTPUT "${wave_module}"
+    COMMAND "${GLSLC}" --target-env=vulkan1.1 "${wave_source}" -o "${wave_module}"
+    DEPENDS "${wave_source}" "${CMAKE_CURRENT_SOURCE_DIR}/wave64.glsl" VERBATIM)
+list(APPEND modules "${wave_module}")
 add_custom_target(validate_shaders ALL DEPENDS ${modules}
     COMMAND "${SPIRV_VAL}" --target-env vulkan1.1 "${CMAKE_CURRENT_BINARY_DIR}/scene.vert.spv"
     COMMAND "${SPIRV_VAL}" --target-env vulkan1.1 "${CMAKE_CURRENT_BINARY_DIR}/scene.frag.spv"
-    COMMAND "${SPIRV_VAL}" --target-env vulkan1.1 "${negative_frag}" VERBATIM)
+    COMMAND "${SPIRV_VAL}" --target-env vulkan1.1 "${negative_frag}"
+    COMMAND "${SPIRV_VAL}" --target-env vulkan1.1 "${wave_module}" VERBATIM)
 add_executable(rikogpu raster.cpp)
 add_dependencies(rikogpu validate_shaders)
 target_link_libraries(rikogpu PRIVATE Vulkan::Vulkan)

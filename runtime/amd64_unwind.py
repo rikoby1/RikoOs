@@ -3,8 +3,68 @@ from dataclasses import dataclass, field
 from struct import unpack_from
 
 
+RUNTIME_FUNCTION_BYTES = 12
+MAX_CHAIN_RECORDS = 32
+EXCEPTION_HANDLER = 1
+TERMINATION_HANDLER = 2
+CHAINED_INFO = 4
+
 NONVOLATILE = frozenset((3, 5, 6, 7, 12, 13, 14, 15))
 MAX_ADDRESS = (1 << 64) - 1
+
+
+@dataclass(frozen=True)
+class UnwindChain:
+    records: int
+    handler_flags: int
+    handler_rva: int | None
+    handler_data_rva: int | None
+
+
+def resolve_unwind_chain(function, read_rva, check_code_span):
+    """Resolve a V1 AMD64 unwind chain and handler metadata from a mapped image.
+
+    read_rva bounds reads to file-backed sections. check_code_span validates
+    executable instruction ranges. The language handler data remains opaque.
+    """
+    seen = set()
+    frame = None
+    for _ in range(MAX_CHAIN_RECORDS):
+        begin, end, unwind = function
+        if begin >= end or not unwind or unwind % 4:
+            raise ValueError("Invalid AMD64 runtime function")
+        check_code_span(begin, end)
+        if unwind in seen:
+            raise ValueError("Cyclic AMD64 unwind chain")
+        seen.add(unwind)
+        version_flags, prologue_size, slots, current_frame = read_rva(unwind, 4)
+        flags = version_flags >> 3
+        if version_flags & 7 != 1 or flags > CHAINED_INFO:
+            raise ValueError("Unsupported AMD64 unwind version or flags")
+        if prologue_size > end - begin:
+            raise ValueError("AMD64 prologue exceeds the function")
+        frame_register, frame_offset = current_frame & 15, current_frame >> 4
+        if (frame_register and frame_register not in NONVOLATILE) or (not frame_register and frame_offset):
+            raise ValueError("Invalid AMD64 unwind frame register")
+        if frame is not None and frame != current_frame:
+            raise ValueError("AMD64 chained frame differs from its parent")
+        frame = current_frame
+
+        tail_offset = 4 + 2 * (slots + (slots & 1))
+        trailer = RUNTIME_FUNCTION_BYTES if flags == CHAINED_INFO else 4 if flags else 0
+        raw = read_rva(unwind, tail_offset + trailer)
+        if flags == CHAINED_INFO:
+            parent = unpack_from("<III", raw, tail_offset)
+            if parent[0] > begin:
+                raise ValueError("AMD64 chained parent follows its child")
+            function = parent
+            continue
+        if flags & (EXCEPTION_HANDLER | TERMINATION_HANDLER):
+            handler_rva, = unpack_from("<I", raw, tail_offset)
+            check_code_span(handler_rva, handler_rva + 1)
+            return UnwindChain(len(seen), flags, handler_rva, unwind + tail_offset + 4)
+        return UnwindChain(len(seen), 0, None, None)
+    raise ValueError("AMD64 unwind chain exceeds the supported depth")
 
 
 @dataclass(frozen=True)

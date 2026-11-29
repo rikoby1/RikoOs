@@ -53,7 +53,8 @@ struct Gpu {
     VkFence fence{};
     Cleanup cleanup;
 
-    explicit Gpu(VkPhysicalDevice physical) : physical(physical) {
+    explicit Gpu(VkPhysicalDevice physical, VkQueueFlagBits requiredQueue = VK_QUEUE_GRAPHICS_BIT)
+        : physical(physical) {
         vkGetPhysicalDeviceProperties(physical, &props);
         vkGetPhysicalDeviceMemoryProperties(physical, &memory);
         uint32_t extensionCount = 0;
@@ -69,8 +70,8 @@ struct Gpu {
         vkGetPhysicalDeviceQueueFamilyProperties(physical, &count, families.data());
         uint32_t family = 0;
         for (; family < count; ++family)
-            if (families[family].queueFlags & VK_QUEUE_GRAPHICS_BIT) break;
-        if (family == count) throw std::runtime_error("No graphics queue");
+            if (families[family].queueFlags & requiredQueue) break;
+        if (family == count) throw std::runtime_error("No queue supports the verification workload");
 
         float priority = 1;
         VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -176,11 +177,12 @@ struct Buffer {
     bool coherent{};
     Cleanup cleanup;
 
-    Buffer(const Gpu& gpu, VkDeviceSize bytes, VkMemoryPropertyFlags properties, VkMemoryPropertyFlags preferred = 0)
+    Buffer(const Gpu& gpu, VkDeviceSize bytes, VkMemoryPropertyFlags properties, VkMemoryPropertyFlags preferred = 0,
+           VkBufferUsageFlags usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT)
         : device(gpu.device), size(bytes) {
         VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         bi.size = bytes;
-        bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        bi.usage = usage;
         VK_TRY(vkCreateBuffer(device, &bi, nullptr, &buffer));
         cleanup.calls.emplace_back([this, owner = &gpu]{
             if (mapping) vkUnmapMemory(device, allocation.handle);
@@ -233,6 +235,105 @@ static VkShaderModule shader(VkDevice device, const std::filesystem::path& path,
     VK_TRY(vkCreateShaderModule(device, &info, nullptr, &module));
     cleanup.calls.emplace_back([=]{ vkDestroyShaderModule(device, module, nullptr); });
     return module;
+}
+
+
+static void verifyWave64(Gpu& gpu, const std::filesystem::path& shaders, uint32_t deviceIndex) {
+    constexpr uint32_t groups = 4, rounds = 2, lanes = 64, fields = 5;
+    VkPhysicalDeviceSubgroupProperties subgroup{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+    VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+    props.pNext = &subgroup;
+    vkGetPhysicalDeviceProperties2(gpu.physical, &props);
+    if (!(subgroup.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) ||
+        !(subgroup.supportedOperations & VK_SUBGROUP_FEATURE_BASIC_BIT))
+        throw std::runtime_error("Compute subgroup operations are unavailable");
+
+    Buffer output(gpu, sizeof(uint32_t) * groups * rounds * lanes * fields,
+                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    Cleanup cleanup;
+    const auto device = gpu.device;
+    VkDescriptorSetLayoutBinding binding{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT};
+    VkDescriptorSetLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    layoutInfo.bindingCount = 1;
+    layoutInfo.pBindings = &binding;
+    VkDescriptorSetLayout layout{};
+    VK_TRY(vkCreateDescriptorSetLayout(device, &layoutInfo, nullptr, &layout));
+    cleanup.calls.emplace_back([=]{ vkDestroyDescriptorSetLayout(device, layout, nullptr); });
+
+    VkPipelineLayoutCreateInfo pipelineLayoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pipelineLayoutInfo.setLayoutCount = 1;
+    pipelineLayoutInfo.pSetLayouts = &layout;
+    VkPipelineLayout pipelineLayout{};
+    VK_TRY(vkCreatePipelineLayout(device, &pipelineLayoutInfo, nullptr, &pipelineLayout));
+    cleanup.calls.emplace_back([=]{ vkDestroyPipelineLayout(device, pipelineLayout, nullptr); });
+
+    VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1};
+    VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    poolInfo.maxSets = 1;
+    poolInfo.poolSizeCount = 1;
+    poolInfo.pPoolSizes = &poolSize;
+    VkDescriptorPool pool{};
+    VK_TRY(vkCreateDescriptorPool(device, &poolInfo, nullptr, &pool));
+    cleanup.calls.emplace_back([=]{ vkDestroyDescriptorPool(device, pool, nullptr); });
+
+    VkDescriptorSetAllocateInfo descriptorInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    descriptorInfo.descriptorPool = pool;
+    descriptorInfo.descriptorSetCount = 1;
+    descriptorInfo.pSetLayouts = &layout;
+    VkDescriptorSet descriptor{};
+    VK_TRY(vkAllocateDescriptorSets(device, &descriptorInfo, &descriptor));
+    VkDescriptorBufferInfo view{output.buffer, 0, output.size};
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet = descriptor;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    write.pBufferInfo = &view;
+    vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+
+    const auto module = shader(device, shaders / "wave64_probe.comp.spv", cleanup);
+    VkComputePipelineCreateInfo compute{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    compute.layout = pipelineLayout;
+    compute.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+    compute.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    compute.stage.module = module;
+    compute.stage.pName = "main";
+    VkPipeline pipeline{};
+    VK_TRY(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &compute, nullptr, &pipeline));
+    cleanup.calls.emplace_back([=]{ vkDestroyPipeline(device, pipeline, nullptr); });
+
+    gpu.submit([&](VkCommandBuffer cmd) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &descriptor, 0, nullptr);
+        vkCmdDispatch(cmd, groups, 1, 1);
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                             0, 1, &mb, 0, nullptr, 0, nullptr);
+    });
+    output.sync(false);
+
+    const auto* actual = static_cast<const uint32_t*>(output.mapping);
+    for (uint32_t group = 0; group < groups; ++group) {
+        const std::array<uint64_t, groups> exec{UINT64_MAX, 0xffff00000000ffffull, 0x180000000ull, 0};
+        for (uint32_t round = 0; round < rounds; ++round) {
+            uint64_t ballot = exec[group];
+            for (uint32_t lane = 0; lane < lanes; ++lane)
+                if ((lane + round) % 3 == 1) ballot &= ~(uint64_t{1} << lane);
+            uint32_t prefix = 0;
+            for (uint32_t lane = 0; lane < lanes; ++lane, actual += fields) {
+                const uint32_t expected[]{uint32_t(ballot), uint32_t(ballot >> 32), prefix,
+                    group * 1000u + round * 100u + (lane ^ 32u), subgroup.subgroupSize};
+                if (!std::equal(std::begin(expected), std::end(expected), actual))
+                    throw std::runtime_error("Wave64 compute result differs at group " + std::to_string(group) +
+                                             ", round " + std::to_string(round) + ", lane " + std::to_string(lane));
+                prefix += (ballot >> lane) & 1;
+            }
+        }
+    }
+    std::cout << "wave64\t" << deviceIndex << '\t' << gpu.props.deviceName << '\t' << subgroup.subgroupSize
+              << '\t' << groups * rounds * lanes * fields << '\n';
 }
 
 
@@ -560,7 +661,7 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL debug(VkDebugUtilsMessageSeverityFlagBitsE
     return VK_FALSE;
 }
 
-static void run(const std::filesystem::path& shaders, bool validation, int selected) {
+static void run(const std::filesystem::path& shaders, bool validation, int selected, bool wave64) {
     VkApplicationInfo ai{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     ai.apiVersion = VK_API_VERSION_1_1;
     ai.pApplicationName = "RikoGPU reference";
@@ -605,15 +706,19 @@ static void run(const std::filesystem::path& shaders, bool validation, int selec
     std::vector<std::unique_ptr<Gpu>> gpus(count);
     for (uint32_t i = 0; i < count; ++i) {
         if (selected >= 0 && int(i) != selected) continue;
-        gpus[i] = std::make_unique<Gpu>(devices[i]);
+        gpus[i] = std::make_unique<Gpu>(devices[i], wave64 ? VK_QUEUE_COMPUTE_BIT : VK_QUEUE_GRAPHICS_BIT);
         auto& gpu = *gpus[i];
+        if (wave64) {
+            verifyWave64(gpu, shaders, i);
+            continue;
+        }
         auto mismatched = raster(gpu,shaders);
         std::cout << "raster\t" << i << '\t' << gpu.props.deviceName << '\t' << gpu.props.vendorID
                   << '\t' << gpu.props.deviceID << '\t' << mismatched << '\t' << gpu.props.driverVersion
                   << '\t' << gpu.props.apiVersion << '\n';
         if (mismatched) throw std::runtime_error("Raster output differs from analytic reference");
     }
-    for (uint32_t i = 0; i < count; ++i) if (gpus[i])
+    for (uint32_t i = 0; !wave64 && i < count; ++i) if (gpus[i])
         for (uint32_t j = 0; j < count; ++j) if (gpus[j])
             transfer(*gpus[i], *gpus[j], i, j);
     for (uint32_t i = 0; i < count; ++i) if (gpus[i])
@@ -622,10 +727,11 @@ static void run(const std::filesystem::path& shaders, bool validation, int selec
 
 int main(int argc, char** argv) {
     try {
-        if (argc < 2 || argc > 4) throw std::runtime_error("rikogpu SHADER_DIR [on|off] [GPU_INDEX]");
+        if (argc < 2 || argc > 5 || (argc == 5 && std::string(argv[4]) != "wave64"))
+            throw std::runtime_error("rikogpu SHADER_DIR [on|off] [GPU_INDEX] [wave64]");
         bool validation = argc < 3 || std::string(argv[2]) == "on";
         int selected = argc < 4 ? -1 : std::stoi(argv[3]);
-        run(argv[1],validation,selected);
+        run(argv[1], validation, selected, argc == 5);
         std::cout << "validation_errors\t" << errors.load() << '\n';
         return errors.load() ? 1 : 0;
     } catch (const std::exception& e) {

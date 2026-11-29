@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 import struct
 
+from .amd64_unwind import (EXCEPTION_HANDLER, RUNTIME_FUNCTION_BYTES, TERMINATION_HANDLER,
+                           resolve_unwind_chain)
 from .guest import install_tls, patch_image
 from .import_inventory import category
 from .native_exports import FIXTURE_ONLY_IMPORTS, KNOWN_NATIVE_IMPORTS
@@ -84,6 +86,50 @@ def summarize_startup(image, *, details=False):
     return report
 
 
+def startup_unwind(image, mapped):
+    if not image.unwind_entries:
+        return None
+
+    def read(rva, size, *, executable=False):
+        if rva <= 0 or size <= 0 or rva + size > len(mapped):
+            raise ValueError("Unwind metadata exceeds the image")
+        for section in image.sections:
+            if section.rva <= rva and rva + size <= section.rva + min(section.raw_size, section.virtual_size):
+                if executable and not section.flags & 0x20000000:
+                    raise ValueError("AMD64 runtime function is outside executable sections")
+                return memoryview(mapped)[rva:rva + size]
+        raise ValueError("Unwind metadata is outside file-backed sections")
+
+    callbacks = image.tls.callbacks if image.tls else ()
+    targets = sorted([(image.entry, "entry"), *((rva, f"tls_{i}") for i, rva in enumerate(callbacks))])
+    report = {}
+    cursor = 0
+    last_end = 0
+    table = read(image.unwind_rva, image.unwind_entries * RUNTIME_FUNCTION_BYTES)
+    for begin, end, unwind in struct.iter_unpack("<III", table):
+        if begin < last_end or begin >= end or end > image.size:
+            raise ValueError("Unsorted or invalid AMD64 runtime function table")
+        last_end = end
+        while cursor < len(targets) and targets[cursor][0] < end:
+            rva, name = targets[cursor]
+            cursor += 1
+            if rva < begin:
+                report[name] = {"status": "no_runtime_function"}
+                continue
+            try:
+                chain = resolve_unwind_chain(
+                    (begin, end, unwind), read, lambda start, stop: read(start, stop - start, executable=True),
+                )
+                report[name] = {"status": "metadata_parsed", "records": chain.records,
+                                "exception_handler": bool(chain.handler_flags & EXCEPTION_HANDLER),
+                                "termination_handler": bool(chain.handler_flags & TERMINATION_HANDLER)}
+            except ValueError as exc:
+                report[name] = {"status": "rejected", "reason": str(exc)}
+    for _, name in targets[cursor:]:
+        report[name] = {"status": "no_runtime_function"}
+    return report
+
+
 def stage_image(image, mapped):
     """Check relocation and TLS initialization in a private, non-executable bytearray."""
     check_code_targets(image, image.entry, *(image.tls.callbacks if image.tls else ()))
@@ -134,6 +180,10 @@ def main():
             report["dependency_plan"] = dependency_report(args.image, image, details=args.details)
         if args.stage_image:
             report["staged_image"] = stage_image(image, mapped)
+            try:
+                report["startup_unwind"] = startup_unwind(image, mapped)
+            except ValueError as exc:
+                report["startup_unwind"] = {"status": "rejected", "reason": str(exc)}
     except (OSError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")
     print(json.dumps(report, indent=2))

@@ -742,6 +742,44 @@ def make_condition_fixture(imports):
     return _make_extended_fixture(imports, b"", entry)
 
 
+def make_srw_fixture(imports):
+    def entry(emit, relative, call):
+        def lock(name, result=None):
+            relative("48 8d 0d", 0x2300)
+            call(name)
+            if result is not None:
+                emit("0f b6 c0")  # TryAcquire returns a Win32 BOOLEAN.
+                relative("89 05", result)
+
+        def timed_wait(flags, result):
+            relative("48 8d 0d", 0x2330)
+            relative("48 8d 15", 0x2300)
+            emit("45 31 c0")  # Zero timeout.
+            emit(f"41 b9 {flags:02x} 00 00 00")
+            call("SleepConditionVariableSRW")
+            relative("89 05", result)
+            call("GetLastError")
+            relative("89 05", result + 4)
+
+        emit("48 83 ec 28")
+        lock("AcquireSRWLockExclusive")  # Static SRWLOCK_INIT.
+        lock("TryAcquireSRWLockShared", 0x2340)
+        timed_wait(0, 0x2344)
+        lock("ReleaseSRWLockExclusive")
+        lock("InitializeSRWLock")
+        lock("AcquireSRWLockShared")
+        lock("TryAcquireSRWLockExclusive", 0x234c)
+        timed_wait(1, 0x2350)
+        lock("ReleaseSRWLockShared")
+        lock("TryAcquireSRWLockExclusive", 0x2358)
+        lock("ReleaseSRWLockExclusive")
+        lock("TryAcquireSRWLockShared", 0x235c)
+        lock("ReleaseSRWLockShared")
+        emit("31 c0 48 83 c4 28 c3")
+
+    return _make_extended_fixture(imports, b"", entry, text_size=0x400)
+
+
 def make_process_library(imports):
     def dll_entry(emit, relative, call):
         emit("83 fa 01 74 03 31 c0 c3")  # Ignore detach.

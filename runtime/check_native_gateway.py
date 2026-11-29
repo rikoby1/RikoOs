@@ -23,10 +23,10 @@ from runtime.xmem import PhysicalCalls
 from runtime.asset_files import AssetFiles
 from runtime.file_calls import ERROR_INVALID_HANDLE, ERROR_NOT_SUPPORTED, INVALID_HANDLE, FileCalls
 from runtime.fixture_pe import (STORAGE_FACTORY_IMPORT, make_condition_fixture, make_critical_section_fixture, make_crt_exit_fixture, make_crt_fixture, make_ctype_fixture, make_export_library, make_file_fixture, make_fixture, make_initialized_library,
-                                make_math_fixture, make_module_lookup_fixture, make_process_fixture, make_process_library, make_static_tls_fixture, make_storage_fixture, make_thread_fixture,
+                                make_math_fixture, make_module_lookup_fixture, make_process_fixture, make_process_library, make_srw_fixture, make_static_tls_fixture, make_storage_fixture, make_thread_fixture,
                                 make_unwind_fixture, make_virtual_memory_fixture)
 from runtime.guest import install_tls, patch_image, resolve_imports
-from runtime.native_exports import (CONDITION_SYMBOLS, CRT_CTYPE_SYMBOLS, CRT_EXIT_SYMBOLS, CRT_LOG_REMAINDER_SYMBOLS, CRT_MATH_SYMBOLS, CRT_SYMBOLS, CRT_TRIG_SYMBOLS, CURRENT_PROCESS_SYMBOL, FILE_SYMBOLS, MODULE_SYMBOLS, PROCESS_SYMBOLS, SYNC_SYMBOLS, PHYSICAL_SYMBOLS,
+from runtime.native_exports import (CONDITION_SYMBOLS, CRT_CTYPE_SYMBOLS, CRT_EXIT_SYMBOLS, CRT_LOG_REMAINDER_SYMBOLS, CRT_MATH_SYMBOLS, CRT_SYMBOLS, CRT_TRIG_SYMBOLS, CURRENT_PROCESS_SYMBOL, FILE_SYMBOLS, MODULE_SYMBOLS, PROCESS_SYMBOLS, SRW_SYMBOLS, SYNC_SYMBOLS, PHYSICAL_SYMBOLS,
                                     THREAD_SYMBOLS, TIME_SYMBOLS, UNWIND_LOOKUP, VMEM_QUERY_SYMBOL, VMEM_SYMBOLS,
                                     WIN32_CLOCK_SYMBOLS, WIN32_SYMBOLS, XMEM_SYMBOLS, win32_bindings)
 from runtime.native_image import EXECUTE, READ, WRITE, check_code_targets, load_fixture, page_permissions
@@ -636,6 +636,23 @@ class NativeGateway(unittest.TestCase):
                 self.assertEqual(ctypes.c_uint32.from_address(base + 0x2340).value, 21)
                 actual = struct.unpack("<11i", ctypes.string_at(base + 0x2350, 44))
                 self.assertEqual(actual, (-1, -1, 0, -1, 0, 0, 0, 0, -1, 0, 0))
+
+    def test_mapped_srw_imports_preserve_ownership_across_timeout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "srw.exe"
+            imports = (*SRW_SYMBOLS, WIN32_SYMBOLS[2])
+            path.write_bytes(make_srw_fixture(imports))
+            image, mapped = map_image(path)
+            check_code_targets(image, image.entry)
+            exports = win32_bindings(self.library.riko_win32_export, sync=True)
+            bindings = resolve_imports(image.imports, exports)
+            callbacks = (ctypes.c_size_t * 0)()
+            with load_fixture(image, mapped, lambda address: patch_image(mapped, image, address, bindings)) as base:
+                self.assertEqual(self.library.riko_start_mapped_fixture(
+                    base, image.entry, callbacks, 0, FILE_HOST(), 0x2000, 0xa00,
+                ), 0)
+                self.assertEqual(struct.unpack("<8I", ctypes.string_at(base + 0x2340, 32)),
+                                 (0, 0, 1460, 0, 0, 1460, 1, 1))
 
     def test_crt_dll_registers_on_attach_and_executes_on_detach(self):
         with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:

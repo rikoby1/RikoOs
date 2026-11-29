@@ -1,0 +1,25 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#include "wave64.glsl"
+
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) writeonly buffer Results {
+    uint words[];
+} results;
+
+void main() {
+    uint lane = gl_LocalInvocationIndex;
+    uint group = gl_WorkGroupID.x;
+    bool executing = group == 0u || (group == 1u && (lane < 16u || lane >= 48u)) ||
+                     (group == 2u && (lane == 31u || lane == 32u));
+    for (uint round = 0u; round < 2u; ++round) {
+        bool predicate = (lane + round) % 3u != 1u;
+        uint value = group * 1000u + round * 100u + lane;
+        uvec4 result = wave64_exchange(value, executing, predicate, lane ^ 32u);
+        uint offset = (group * 128u + round * 64u + lane) * 5u;
+        for (uint i = 0u; i < 4u; ++i)
+            results.words[offset + i] = result[i];
+        results.words[offset + 4u] = gl_SubgroupSize;
+    }
+}

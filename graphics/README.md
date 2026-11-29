@@ -40,3 +40,7 @@ RDNA2 fixture artık s2 girişini Vulkan push constant ile alıyor. İşaretli v
 [windows-transfer.json](windows-transfer.json) doğrulama katmanı kapalı koşuda 4 MiB için AMD → NVIDIA medyan 2,473 ms, NVIDIA → AMD medyan 2,191 ms kaydetti. Örnek sayısı ve tek yük boyutu kullanım alanını sınırlar. Hedef makinada native Linux üzerinde karşılaştırmalı test ve gerçek bir render/present yükü planlanıyor. Aynı sahnede oyun CPU/GPU süreleri ölçülene kadar otomatik hibrit profil seçimi ertelendi.
 
 İlk Windows yapılandırmasında Visual Studio jeneratörü derleyiciyi bulamadı. Başlangıç betiği kurulu vcvars64 ortamını yükleyip Ninja ile derlemeyi doğruladı.
+
+## Wave64 compute verification
+
+Run the existing CMake build, then run the renderer with the built shader directory and arguments `on -1 wave64`. Pass a GPU index in place of `-1` to test one device. The shader maps a guest wave to a uniform 64-invocation compute workgroup and preserves both halves of the ballot, the prefix count and cross-half lane reads. Barriers protect scratch reuse. Windows verification checked 2,560 output words each on Radeon at subgroup size 64 and RTX 3050 Laptop at subgroup size 32 with zero Vulkan validation errors. The helper covers the synthetic compute path. RDNA2 instruction decoding, divergent barriers, fragment/helper lanes and guest dispatch layout still require integration. [Vulkan subgroup properties](https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceSubgroupProperties.html)

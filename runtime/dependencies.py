@@ -3,7 +3,8 @@ from collections import Counter, defaultdict
 from pathlib import Path
 import stat
 
-from .native_exports import FIXTURE_ONLY_IMPORTS, KNOWN_NATIVE_IMPORTS
+from .import_inventory import category
+from .native_exports import FIXTURE_ONLY_IMPORTS, KNOWN_NATIVE_IMPORTS, NATIVE_ALIASES
 from .pe_image import read_library
 
 
@@ -11,7 +12,53 @@ MAX_MODULES = 128
 MAX_FORWARD_DEPTH = 32
 
 
-def dependency_report(path, image):
+_KERNEL32_FAMILIES = {
+    symbol: family
+    for family, names in {
+        "win32.file": "SetFilePointer CreateFileA CreateFileW WriteFile ReadFile GetFileAttributesW",
+        "win32.synch": ("SetEvent WaitForSingleObject CreateEventW DeleteCriticalSection LeaveCriticalSection "
+                       "InitializeCriticalSection EnterCriticalSection SleepConditionVariableSRW WakeAllConditionVariable "
+                       "AcquireSRWLockExclusive ReleaseSRWLockExclusive"),
+        "win32.processthreads": "GetCurrentThreadId GetCurrentProcessId GetCurrentProcess GetStartupInfoW TerminateProcess",
+        "win32.sysinfo": "GetSystemTimeAsFileTime IsProcessorFeaturePresent",
+        "win32.threadpool": ("DisassociateCurrentThreadFromCallback CloseThreadpoolTimer WaitForThreadpoolTimerCallbacks "
+                             "SetThreadpoolTimer CreateThreadpoolTimer CloseThreadpoolWork WaitForThreadpoolWorkCallbacks "
+                             "SubmitThreadpoolWork CreateThreadpoolWork CallbackMayRunLong"),
+        "win32.libraryloader": ("GetProcAddress DisableThreadLibraryCalls LoadLibraryExW LoadLibraryExA GetModuleFileNameW "
+                               "FreeLibrary GetModuleHandleW LoadLibraryW"),
+        "win32.errorhandling": "GetLastError SetUnhandledExceptionFilter UnhandledExceptionFilter",
+        "win32.rtlsupport": "RtlVirtualUnwind RtlLookupFunctionEntry RtlCaptureContext",
+        "win32.debug": "IsDebuggerPresent OutputDebugStringA",
+        "win32.localization": "MultiByteToWideChar WideCharToMultiByte",
+        "win32.handle": "CloseHandle",
+        "win32.memory": "GlobalFree",
+        "win32.interlocked": "InitializeSListHead",
+        "win32.profile": "QueryPerformanceCounter",
+    }.items()
+    for symbol in names.split()
+}
+
+
+def import_family(dll, symbol=None):
+    name = dll.casefold()
+    if name == "kernel32.dll":
+        return _KERNEL32_FAMILIES.get(symbol, "win32.kernel32")
+    if name == "crypt32.dll":
+        return "win32.crypto"
+    if name == "xaudio2_9.dll":
+        return "audio"
+    for prefix, family in (("api-ms-win-crt-", "crt"), ("api-ms-win-core-", "win32")):
+        if name.startswith(prefix):
+            contract = name.removeprefix(prefix).split("-l", 1)[0]
+            return f"{family}.{contract}"
+    if name.startswith("vcruntime"):
+        return "crt.vcruntime"
+    if name.startswith("msvcp"):
+        return "crt.cpp"
+    return category(name)
+
+
+def dependency_report(path, image, *, details=False):
     root = Path(path).resolve(strict=True).parent
     files = defaultdict(list)
     for candidate in root.iterdir():
@@ -44,7 +91,7 @@ def dependency_report(path, image):
                 rejected["unreadable_or_invalid_pe"] += 1
         modules[name] = library
         if library is not None:
-            pending.append(library)
+            pending.append((name, library))
         return library
 
     def resolve(dll, symbol):
@@ -56,7 +103,9 @@ def dependency_report(path, image):
                 return "forwarder_cycle"
             seen.add(key)
             if key in KNOWN_NATIVE_IMPORTS:
-                return "native_forwarder" if forwarded else "native_candidate"
+                if forwarded:
+                    return "native_forwarder"
+                return "native_alias" if key in NATIVE_ALIASES else "native_candidate"
             if key in FIXTURE_ONLY_IMPORTS:
                 return "fixture_only"
             library = open_module(dll)
@@ -83,18 +132,38 @@ def dependency_report(path, image):
             forwarded = True
         return "forwarder_depth"
 
-    def count(imports, outcomes):
+    missing_families = defaultdict(Counter)
+    missing_providers = defaultdict(Counter)
+    missing_by_importer = defaultdict(Counter)
+    rows = []
+
+    def count(importer, phase, imports, outcomes):
         for item in imports:
             symbol = item.symbol if item.symbol is not None else item.ordinal
-            outcomes[resolve(item.dll.casefold(), symbol)] += 1
+            dll = item.dll.casefold()
+            outcome = resolve(dll, symbol)
+            outcomes[outcome] += 1
+            if outcome not in {"native_candidate", "native_forwarder", "native_alias", "local_export", "local_forwarder"}:
+                group = "main" if importer == "<exe>" else "adjacent"
+                missing_families[group][import_family(dll, symbol)] += 1
+                missing_providers[group][dll] += 1
+                missing_by_importer[group][importer] += 1
+            if details:
+                rows.append({"importer": importer, "phase": phase, "dll": dll, "symbol": symbol, "outcome": outcome})
 
     direct, delayed, transitive = Counter(), Counter(), Counter()
-    count(image.imports, direct)
-    count(image.delay_imports, delayed)
+    count("<exe>", "static", image.imports, direct)
+    count("<exe>", "delay", image.delay_imports, delayed)
     while pending:
-        library = pending.pop()
-        count(library.imports, transitive)
-        count(library.delay_imports, transitive)
-    return {"direct": dict(direct), "delay": dict(delayed), "transitive": dict(transitive),
-            "adjacent_modules_parsed": sum(module is not None for module in modules.values()),
-            "rejected_modules": dict(rejected)}
+        name, library = pending.pop()
+        count(name, "static", library.imports, transitive)
+        count(name, "delay", library.delay_imports, transitive)
+    report = {"direct": dict(direct), "delay": dict(delayed), "transitive": dict(transitive),
+              "adjacent_modules_parsed": sum(module is not None for module in modules.values()),
+              "rejected_modules": dict(rejected)}
+    for key, values in (("missing_by_family", missing_families), ("missing_by_provider", missing_providers),
+                        ("missing_by_importer", missing_by_importer)):
+        report[key] = {scope: dict(sorted(counts.items())) for scope, counts in values.items()}
+    if details:
+        report["imports"] = rows
+    return report

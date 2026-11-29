@@ -2,11 +2,15 @@
 #![cfg(target_arch = "x86_64")]
 
 mod native_crt;
+mod native_ctype;
 mod native_files;
 mod native_host;
+mod native_math;
 mod native_modules;
+mod native_process;
 mod native_static_tls;
 mod native_storage;
+mod native_sync;
 mod native_thread;
 mod native_unwind;
 mod native_vmem;
@@ -154,13 +158,17 @@ pub extern "C" fn riko_fixture_import() -> usize {
 #[no_mangle]
 pub extern "C" fn riko_win32_export(id: u32) -> usize {
     match id {
-        1..=6 | 19..=21 | 29 => native_win32::address(id),
+        1..=6 | 19..=21 | 29 | 55..=56 => native_win32::address(id),
         7..=11 => native_files::address(id),
         24..=25 | 28 => native_vmem::address(id),
         26..=27 => native_xmem::address(id),
         30..=36 => native_crt::address(id),
         37 => native_unwind::address(),
         38..=40 => native_modules::address(id),
+        41..=54 => native_math::address(id),
+        57..=63 => native_process::address(id),
+        64..=72 => native_ctype::address(id),
+        73..=83 => native_sync::address(id),
         _ => native_thread::address(id),
     }
 }
@@ -168,6 +176,66 @@ pub extern "C" fn riko_win32_export(id: u32) -> usize {
 #[no_mangle]
 pub extern "C" fn riko_probe_win32() -> u32 {
     native_win32::probe()
+}
+
+#[repr(C)]
+pub struct ModuleInitializer {
+    base: usize,
+    entry: usize,
+    callbacks: *const usize,
+    count: usize,
+    writable_rva: usize,
+    writable_size: usize,
+}
+
+impl ModuleInitializer {
+    fn writable(&self) -> Option<(usize, usize)> {
+        if self.base == 0
+            || self.base.checked_add(self.entry).is_none()
+            || self.count > 64
+            || self.callbacks.is_null()
+        {
+            return None;
+        }
+        let begin = self.base.checked_add(self.writable_rva)?;
+        Some((begin, begin.checked_add(self.writable_size)?))
+    }
+
+    unsafe fn notify(&self, reason: u32, reserved: usize) -> bool {
+        let (begin, end) = self.writable().unwrap();
+        native_win32::with_writable(begin, end, || {
+            let callbacks =
+                || unsafe { notify_tls(self.base, self.callbacks, self.count, reason, reserved) };
+            if reason == PROCESS_ATTACH {
+                callbacks();
+            }
+            let result = if self.entry == 0 {
+                true
+            } else {
+                let dll_main: extern "win64" fn(usize, u32, usize) -> i32 =
+                    unsafe { std::mem::transmute(self.base + self.entry) };
+                dll_main(self.base, reason, reserved) != 0
+            };
+            if reason == 0 {
+                callbacks();
+            }
+            result
+        })
+    }
+}
+
+unsafe fn notify_tls(
+    base: usize,
+    callbacks: *const usize,
+    count: usize,
+    reason: u32,
+    reserved: usize,
+) {
+    for &rva in unsafe { std::slice::from_raw_parts(callbacks, count) } {
+        let callback: extern "win64" fn(usize, u32, usize) =
+            unsafe { std::mem::transmute(base + rva) };
+        callback(base, reason, reserved);
+    }
 }
 
 /// # Safety
@@ -185,29 +253,86 @@ pub unsafe extern "C" fn riko_start_mapped_fixture(
     writable_rva: usize,
     writable_size: usize,
 ) -> u32 {
-    if base == 0 || callbacks.is_null() || count > 64 {
+    unsafe {
+        let empty = [];
+        riko_start_chain_fixture(
+            base,
+            entry,
+            callbacks,
+            count,
+            files,
+            writable_rva,
+            writable_size,
+            empty.as_ptr(),
+            0,
+        )
+    }
+}
+
+/// # Safety
+/// All images must be sealed synthetic fixtures whose code targets were
+/// verified by the caller. Libraries arrive in dependency-first order.
+#[no_mangle]
+pub unsafe extern "C" fn riko_start_chain_fixture(
+    base: usize,
+    entry: usize,
+    callbacks: *const usize,
+    count: usize,
+    files: Option<native_host::HostCall>,
+    writable_rva: usize,
+    writable_size: usize,
+    libraries: *const ModuleInitializer,
+    library_count: usize,
+) -> u32 {
+    if libraries.is_null() || library_count > 64 {
         return 0x8007_0057;
     }
-    let Some(begin) = base.checked_add(writable_rva) else {
+    let main = ModuleInitializer {
+        base,
+        entry,
+        callbacks,
+        count,
+        writable_rva,
+        writable_size,
+    };
+    let Some((begin, end)) = main.writable() else {
         return 0x8007_0057;
     };
-    let Some(end) = begin.checked_add(writable_size) else {
+    let modules = unsafe { std::slice::from_raw_parts(libraries, library_count) };
+    if modules.iter().enumerate().any(|(index, module)| {
+        module.writable().is_none()
+            || module.base == base
+            || modules[..index]
+                .iter()
+                .any(|other| other.base == module.base)
+    }) {
         return 0x8007_0057;
-    };
-    native_crt::with_errno(|| {
-        native_vmem::scope(|| {
-            native_thread::scope(|| {
-                native_win32::with_writable(begin, end, || {
-                    native_host::with_dispatch(files, || {
-                        // The caller checks all RVAs against the sealed mapping before entry.
-                        for &rva in unsafe { std::slice::from_raw_parts(callbacks, count) } {
-                            let attach: extern "win64" fn(usize, u32, usize) =
-                                unsafe { std::mem::transmute(base + rva) };
-                            attach(base, PROCESS_ATTACH, 0);
-                        }
-                        let start: extern "win64" fn() -> u32 =
-                            unsafe { std::mem::transmute(base + entry) };
-                        start()
+    }
+    native_sync::scope(|| {
+        native_crt::with_errno(|| {
+            native_vmem::scope(|| {
+                native_thread::scope(|| {
+                    native_win32::with_writable(begin, end, || {
+                        native_host::with_dispatch(files, || {
+                            let static_load_marker = 0u8;
+                            let reserved = std::ptr::from_ref(&static_load_marker) as usize;
+                            for (index, module) in modules.iter().enumerate() {
+                                if !unsafe { module.notify(PROCESS_ATTACH, reserved) } {
+                                    for loaded in modules[..=index].iter().rev() {
+                                        unsafe { loaded.notify(0, 0) };
+                                    }
+                                    return 0x8007_045a; // ERROR_DLL_INIT_FAILED
+                                }
+                            }
+                            unsafe { notify_tls(base, callbacks, count, PROCESS_ATTACH, 0) };
+                            let start: extern "win64" fn() -> u32 =
+                                unsafe { std::mem::transmute(base + entry) };
+                            let result = start();
+                            for module in modules.iter().rev() {
+                                unsafe { module.notify(0, reserved) };
+                            }
+                            result
+                        })
                     })
                 })
             })
@@ -402,4 +527,49 @@ pub unsafe extern "C" fn riko_start_unwind_fixture(
             )
         })
     }
+}
+
+/// # Safety
+/// Valid for sealed fixtures. The input record and its buffers must be readable.
+#[no_mangle]
+pub unsafe extern "C" fn riko_start_process_fixture(
+    base: usize,
+    entry: usize,
+    callbacks: *const usize,
+    count: usize,
+    files: Option<native_host::HostCall>,
+    writable_rva: usize,
+    writable_size: usize,
+    libraries: *const ModuleInitializer,
+    library_count: usize,
+    input: *const native_process::ProcessInput,
+) -> u32 {
+    let Some(input) = (unsafe { input.as_ref() }) else {
+        return 0x8007_0057;
+    };
+    unsafe {
+        native_process::with_parameters(input, || {
+            riko_start_chain_fixture(
+                base,
+                entry,
+                callbacks,
+                count,
+                files,
+                writable_rva,
+                writable_size,
+                libraries,
+                library_count,
+            )
+        })
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn riko_probe_critical_section() -> u32 {
+    u32::from(native_sync::probe())
+}
+
+#[no_mangle]
+pub extern "C" fn riko_probe_condition_variable() -> u32 {
+    u32::from(native_sync::probe_condition())
 }

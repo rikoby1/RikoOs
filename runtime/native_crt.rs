@@ -53,8 +53,12 @@ pub fn with_errno<T>(run: impl FnOnce() -> T) -> T {
     run()
 }
 
-fn set_errno(value: i32) {
+pub(super) fn set_errno(value: i32) {
     ERRNO.with(|errno| errno.set(value));
+}
+
+pub(super) fn errno_value() -> i32 {
+    ERRNO.with(Cell::get)
 }
 
 extern "win64" fn errno() -> *mut i32 {

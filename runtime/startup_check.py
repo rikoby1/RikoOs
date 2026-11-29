@@ -131,7 +131,7 @@ def main():
         if args.dependencies:
             from .dependencies import dependency_report
 
-            report["dependency_plan"] = dependency_report(args.image, image)
+            report["dependency_plan"] = dependency_report(args.image, image, details=args.details)
         if args.stage_image:
             report["staged_image"] = stage_image(image, mapped)
     except (OSError, ValueError) as exc:

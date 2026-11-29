@@ -168,6 +168,101 @@ extern "win64" fn precise_system_time(out: usize) {
     store_filetime(out, true);
 }
 
+#[repr(C)]
+struct WinSystemTime {
+    year: u16,
+    month: u16,
+    day_of_week: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    milliseconds: u16,
+}
+
+#[cfg(windows)]
+fn utc_now() -> Option<WinSystemTime> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemTime(out: *mut WinSystemTime);
+    }
+    let mut result = std::mem::MaybeUninit::uninit();
+    unsafe {
+        GetSystemTime(result.as_mut_ptr());
+        Some(result.assume_init())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn utc_now() -> Option<WinSystemTime> {
+    use std::ffi::{c_char, c_long};
+    use std::mem::MaybeUninit;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[repr(C)]
+    struct Tm {
+        second: i32,
+        minute: i32,
+        hour: i32,
+        day: i32,
+        month: i32,
+        year: i32,
+        day_of_week: i32,
+        year_day: i32,
+        daylight_saving: i32,
+        utc_offset: c_long,
+        zone: *const c_char,
+    }
+
+    extern "C" {
+        fn gmtime_r(seconds: *const i64, result: *mut Tm) -> *mut Tm;
+    }
+
+    let now = SystemTime::now();
+    let millis = match now.duration_since(UNIX_EPOCH) {
+        Ok(after) => after.as_millis() as i128,
+        Err(before) => -(before.duration().as_nanos().div_ceil(1_000_000) as i128),
+    };
+    let seconds = i64::try_from(millis.div_euclid(1000)).ok()?;
+    let mut tm = MaybeUninit::uninit();
+    if unsafe { gmtime_r(&seconds, tm.as_mut_ptr()) }.is_null() {
+        return None;
+    }
+    let tm = unsafe { tm.assume_init() };
+    Some(WinSystemTime {
+        year: u16::try_from(tm.year.checked_add(1900)?).ok()?,
+        month: (tm.month + 1) as u16,
+        day_of_week: tm.day_of_week as u16,
+        day: tm.day as u16,
+        hour: tm.hour as u16,
+        minute: tm.minute as u16,
+        second: tm.second as u16,
+        milliseconds: millis.rem_euclid(1000) as u16,
+    })
+}
+
+extern "win64" fn get_system_time(out: usize) {
+    if !writable(out, std::mem::size_of::<WinSystemTime>()) {
+        set_last_error(998);
+        return;
+    }
+    if let Some(value) = utc_now() {
+        unsafe { std::ptr::write_unaligned(out as *mut WinSystemTime, value) };
+    } else {
+        set_last_error(31);
+    }
+}
+
+extern "win64" fn sleep(milliseconds: u32) {
+    match milliseconds {
+        0 => std::thread::yield_now(),
+        u32::MAX => loop {
+            std::thread::park();
+        },
+        _ => std::thread::sleep(std::time::Duration::from_millis(milliseconds.into())),
+    }
+}
+
 pub fn address(id: u32) -> usize {
     match id {
         1 => process_id as extern "win64" fn() -> u32 as usize,
@@ -180,6 +275,8 @@ pub fn address(id: u32) -> usize {
         20 => system_time as extern "win64" fn(usize) as usize,
         21 => precise_system_time as extern "win64" fn(usize) as usize,
         29 => current_process as extern "win64" fn() -> usize as usize,
+        55 => sleep as extern "win64" fn(u32) as usize,
+        56 => get_system_time as extern "win64" fn(usize) as usize,
         _ => 0,
     }
 }

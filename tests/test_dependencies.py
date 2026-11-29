@@ -86,3 +86,22 @@ class DependencyTests(unittest.TestCase):
         image = replace(image, relocations=tuple(rva for rva in image.relocations if rva != 0x20f0))
         with self.assertRaisesRegex(ValueError, "TLS callback array"):
             stage_image(image, mapped)
+
+
+    def test_missing_dependencies_are_classified_by_provider_and_importer(self):
+        path = self.library("fixture.dll")
+        source = bytearray(path.read_bytes())
+        struct.pack_into("<II", source, 0x98 + 120, 0x2140, 40)
+        struct.pack_into("<IIIII", source, 0x540, 0x2090, 0, 0, 0x20a0, 0x2080)
+        source[0x554:0x568] = bytes(20)
+        dll = b"api-ms-win-crt-math-l1-1-0.dll\0"
+        source[0x4a0:0x4a0 + len(dll)] = dll
+        struct.pack_into("<Q", source, 0x490, 0x2128)
+        source[0x528:0x531] = b"\0\0custom\0"
+        path.write_bytes(source)
+        report = dependency_report(self.exe, read_image(self.exe), details=True)
+        self.assertEqual(report["missing_by_family"]["adjacent"], {"crt.math": 1})
+        self.assertEqual(report["missing_by_importer"]["adjacent"], {"fixture.dll": 1})
+        row = report["imports"][-1]
+        self.assertEqual((row["importer"], row["symbol"], row["outcome"]), ("fixture.dll", "custom", "missing_provider"))
+        self.assertNotIn("imports", dependency_report(self.exe, read_image(self.exe)))

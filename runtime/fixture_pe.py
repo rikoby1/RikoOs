@@ -208,6 +208,10 @@ def _thread_entry(emit, relative, call):
     call("GetSystemTimeAsFileTime")
     relative("48 8d 0d", 0x2380)
     call("GetSystemTimePreciseAsFileTime")
+    emit("b9 14 00 00 00")
+    call("Sleep")
+    relative("48 8d 0d", 0x23a0)
+    call("GetSystemTime")
     emit("b9 20 00 00 00 31 d2")  # Size 32, default CPU attributes.
     call("XMemAllocDefault")
     emit("48 85 c0 75 05 48 83 c4 38 c3")
@@ -517,3 +521,186 @@ def _module_entry(emit, relative, call):
     relative("48 89 05", 0x2360)
     relative("48 8b 05", 0x2350)
     emit("48 85 c0 75 05 48 83 c4 28 c3 ff d0 48 83 c4 28 c3")
+
+
+def make_math_fixture(imports, operands):
+    literals = bytearray()
+    for value, sign, single in operands:
+        fmt = "<f4xf4x" if single else "<dd"
+        literals.extend(struct.pack(fmt, value, sign))
+
+    def entry(emit, relative, call):
+        emit("48 83 ec 28")
+        for index, ((_, symbol), (_, _, single)) in enumerate(zip(imports, operands)):
+            operand = 0x3000 + index * 16
+            prefix = "f3" if single else "f2"
+            relative(prefix + " 0f 10 05", operand)
+            relative(prefix + " 0f 10 0d", operand + 8)
+            call(symbol)
+            relative(prefix + " 0f 11 05", 0x2340 + index * 8)
+        call("_errno")
+        emit("8b 00 48 83 c4 28 c3")
+
+    return _make_extended_fixture(imports, bytes(literals), entry, text_size=0x400)
+
+
+def make_initialized_library(*, depends=False, fail=False):
+    data = bytearray(make_export_library())
+    struct.pack_into("<I", data, 0x98 + 16, 0x1080)
+    if depends:
+        struct.pack_into("<II", data, 0x98 + 120, 0x2140, 40)
+        struct.pack_into("<IIIII", data, 0x540, 0x2090, 0, 0, 0x20a0, 0x2080)
+        data[0x554:0x568] = bytes(20)
+
+    # This export returns the DLL's attach marker, zero before DllMain.
+    data[0x260:0x267] = b"\x8b\x05" + struct.pack("<i", 0x2010 - 0x1066) + b"\xc3"
+    body = bytearray.fromhex("83 fa 01 75 00")  # Non-attach branch.
+    checks = []
+
+    def must_succeed(test):
+        body.extend(bytes.fromhex(test))
+        body.extend(b"\x75\x00")
+        checks.append(len(body) - 1)
+
+    must_succeed("83 b9 00 20 00 00 2d")  # TLS must have run first.
+    body.extend(bytes.fromhex("4d 85 c0 74 00"))
+    checks.append(len(body) - 1)  # Static load marker must be nonzero.
+    if depends:
+        body.extend(bytes.fromhex("48 83 ec 38 48 89 4c 24 20 ff 15"))
+        body.extend(struct.pack("<i", 0x2080 - (0x1080 + len(body) + 4)))
+        body.extend(bytes.fromhex("48 8b 4c 24 20 48 83 c4 38"))
+        must_succeed("3d 11 47 00 00")
+    body.extend(bytes.fromhex("c7 81 10 20 00 00 11 47 00 00 b8"))
+    body.extend(struct.pack("<I", not fail))
+    body.extend(b"\xc3")
+    for jump in checks:
+        body[jump] = len(body) - (jump + 1)
+    body.extend(bytes.fromhex("31 c0 c3"))  # Failure return.
+    body[4] = len(body) - 5
+    body.extend(bytes.fromhex("c7 81 14 20 00 00 01 00 00 00 31 c0 c3"))
+    data[0x280:0x280 + len(body)] = body
+    return bytes(data)
+
+
+def make_process_fixture(imports):
+    return _make_extended_fixture(imports, b"", _process_entry)
+
+
+def _process_entry(emit, relative, call):
+    emit("48 83 ec 28")
+    call("GetCommandLineA")
+    emit("48 8b 00")
+    relative("48 89 05", 0x2340)
+    emit("b9 01 00 00 00")
+    call("_configure_narrow_argv")
+    relative("89 05", 0x2348)
+    call("__p___argc")
+    emit("8b 00")
+    relative("89 05", 0x234c)
+    call("__p___argv")
+    emit("48 8b 00 48 8b 50 10")  # Dereference argv and read its terminator.
+    relative("48 89 15", 0x2350)
+    emit("48 8b 40 08 48 8b 00")  # Read the second argument.
+    relative("48 89 05", 0x2358)
+    call("_initialize_narrow_environment")
+    relative("89 05", 0x2360)
+    call("_get_initial_narrow_environment")
+    emit("48 8b 00 48 8b 00")
+    relative("48 89 05", 0x2368)
+    emit("b9 02 00 00 00")
+    call("_configure_narrow_argv")  # Wildcard expansion is not implemented.
+    relative("89 05", 0x2370)
+    relative("48 8d 0d", 0x2374)
+    call("_get_errno")
+    emit("48 83 c4 28 c3")
+
+
+def make_ctype_fixture(imports, calls):
+    def entry(emit, relative, call):
+        emit("48 83 ec 28")
+        for index, (name, value) in enumerate(calls):
+            emit("b9")
+            emit(struct.pack("<i", value).hex())
+            call(name)
+            relative("89 05", 0x2340 + index * 4)
+        emit("31 c0 48 83 c4 28 c3")
+
+    return _make_extended_fixture(imports, b"", entry)
+
+
+def make_critical_section_fixture(imports):
+    def entry(emit, relative, call):
+        def lock_call(name):
+            relative("48 8d 0d", 0x2300)
+            call(name)
+
+        emit("48 83 ec 28")
+        lock_call("InitializeCriticalSection")
+        lock_call("EnterCriticalSection")
+        lock_call("TryEnterCriticalSection")
+        relative("89 05", 0x2340)
+        lock_call("LeaveCriticalSection")
+        lock_call("LeaveCriticalSection")
+        lock_call("DeleteCriticalSection")
+        lock_call("TryEnterCriticalSection")
+        relative("89 05", 0x2344)
+        call("GetLastError")
+        relative("89 05", 0x2348)
+        emit("ba 10 00 00 00 41 b8 00 00 00 01")
+        lock_call("InitializeCriticalSectionEx")
+        relative("89 05", 0x234c)
+        lock_call("DeleteCriticalSection")
+        emit("ba 40 00 00 00")
+        lock_call("InitializeCriticalSectionAndSpinCount")
+        relative("89 05", 0x2350)
+        lock_call("DeleteCriticalSection")
+        emit("31 c0 48 83 c4 28 c3")
+
+    return _make_extended_fixture(imports, b"", entry)
+
+
+def make_condition_fixture(imports):
+    def entry(emit, relative, call):
+        def section(name):
+            relative("48 8d 0d", 0x2300)
+            call(name)
+
+        def condition(name):
+            relative("48 8d 0d", 0x2330)
+            call(name)
+
+        emit("48 83 ec 28")
+        section("InitializeCriticalSection")
+        condition("InitializeConditionVariable")
+        section("EnterCriticalSection")
+        relative("48 8d 0d", 0x2330)
+        relative("48 8d 15", 0x2300)
+        emit("45 31 c0")
+        call("SleepConditionVariableCS")
+        relative("89 05", 0x2340)
+        call("GetLastError")
+        relative("89 05", 0x2344)
+        section("LeaveCriticalSection")  # Must be the owner again.
+        section("DeleteCriticalSection")  # No lingering sleeper may block delete.
+        section("TryEnterCriticalSection")
+        relative("89 05", 0x2348)
+        call("GetLastError")
+        relative("89 05", 0x234c)
+        emit("31 c0 48 83 c4 28 c3")
+
+    return _make_extended_fixture(imports, b"", entry)
+
+
+def make_process_library(imports):
+    def dll_entry(emit, relative, call):
+        emit("83 fa 01 74 03 31 c0 c3")  # Ignore detach.
+        emit("48 83 ec 28 b9 01 00 00 00")
+        call("_configure_narrow_argv")
+        emit("85 c0 74 07 31 c0 48 83 c4 28 c3")
+        call("__p___argc")
+        emit("83 38 02 0f 94 c0 0f b6 c0 48 83 c4 28 c3")
+
+    data = bytearray(_make_extended_fixture(imports, b"", dll_entry))
+    flags, = struct.unpack_from("<H", data, 0x96)
+    struct.pack_into("<H", data, 0x96, flags | 0x2000)
+    return bytes(data)

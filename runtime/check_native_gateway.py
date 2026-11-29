@@ -1,9 +1,11 @@
 """Compile and test the synthetic x64 gateway and DirectStorage round trip."""
 import ctypes
+from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import replace
 import os
+import math
 from pathlib import Path
 import platform
 import struct
@@ -20,13 +22,13 @@ from runtime.pages import PAGE_SIZE, PageMemory
 from runtime.xmem import PhysicalCalls
 from runtime.asset_files import AssetFiles
 from runtime.file_calls import ERROR_INVALID_HANDLE, ERROR_NOT_SUPPORTED, INVALID_HANDLE, FileCalls
-from runtime.fixture_pe import (STORAGE_FACTORY_IMPORT, make_crt_fixture, make_export_library, make_file_fixture, make_fixture,
-                                make_module_lookup_fixture, make_static_tls_fixture, make_storage_fixture, make_thread_fixture,
+from runtime.fixture_pe import (STORAGE_FACTORY_IMPORT, make_condition_fixture, make_critical_section_fixture, make_crt_fixture, make_ctype_fixture, make_export_library, make_file_fixture, make_fixture, make_initialized_library,
+                                make_math_fixture, make_module_lookup_fixture, make_process_fixture, make_process_library, make_static_tls_fixture, make_storage_fixture, make_thread_fixture,
                                 make_unwind_fixture, make_virtual_memory_fixture)
 from runtime.guest import install_tls, patch_image, resolve_imports
-from runtime.native_exports import (CRT_SYMBOLS, CURRENT_PROCESS_SYMBOL, FILE_SYMBOLS, MODULE_SYMBOLS, PHYSICAL_SYMBOLS,
+from runtime.native_exports import (CONDITION_SYMBOLS, CRT_CTYPE_SYMBOLS, CRT_MATH_SYMBOLS, CRT_SYMBOLS, CURRENT_PROCESS_SYMBOL, FILE_SYMBOLS, MODULE_SYMBOLS, PROCESS_SYMBOLS, SYNC_SYMBOLS, PHYSICAL_SYMBOLS,
                                     THREAD_SYMBOLS, TIME_SYMBOLS, UNWIND_LOOKUP, VMEM_QUERY_SYMBOL, VMEM_SYMBOLS,
-                                    WIN32_SYMBOLS, XMEM_SYMBOLS, win32_bindings)
+                                    WIN32_CLOCK_SYMBOLS, WIN32_SYMBOLS, XMEM_SYMBOLS, win32_bindings)
 from runtime.native_image import EXECUTE, READ, WRITE, check_code_targets, load_fixture, page_permissions
 from runtime.module_calls import LoadedModule, ModuleCalls
 from runtime.pe_image import map_image, map_library
@@ -36,6 +38,22 @@ BUILD = Path(os.environ.get("RIKO_NATIVE_BUILD_DIR", SOURCE.parent.parent / "bui
 HOST = ctypes.CFUNCTYPE(ctypes.c_uint32, ctypes.c_uint32, *([ctypes.c_uint64] * 6))
 FILE_HOST = ctypes.CFUNCTYPE(ctypes.c_uint64, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint64),
                             ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint32))
+class ModuleInitializer(ctypes.Structure):
+    _fields_ = [
+        ("base", ctypes.c_size_t), ("entry", ctypes.c_size_t),
+        ("callbacks", ctypes.POINTER(ctypes.c_size_t)), ("count", ctypes.c_size_t),
+        ("writable_rva", ctypes.c_size_t), ("writable_size", ctypes.c_size_t),
+    ]
+
+
+class ProcessInput(ctypes.Structure):
+    _fields_ = [(name, kind) for name, kind in (
+        ("argv", ctypes.c_void_p), ("argv_bytes", ctypes.c_size_t),
+        ("environment", ctypes.c_void_p), ("environment_bytes", ctypes.c_size_t),
+        ("command_line", ctypes.c_void_p), ("command_line_bytes", ctypes.c_size_t),
+    )]
+
+
 ABI_ARGS = (0x123456789abcdef0, 2, 3, 4, 5, 0xfedcba9876543210)
 
 
@@ -64,12 +82,24 @@ class NativeGateway(unittest.TestCase):
             FILE_HOST, ctypes.c_size_t, ctypes.c_size_t,
         ]
         cls.library.riko_start_mapped_fixture.restype = ctypes.c_uint32
+        cls.library.riko_start_chain_fixture.argtypes = [
+            *cls.library.riko_start_mapped_fixture.argtypes, ctypes.POINTER(ModuleInitializer), ctypes.c_size_t,
+        ]
+        cls.library.riko_start_chain_fixture.restype = ctypes.c_uint32
+        cls.library.riko_start_process_fixture.argtypes = [
+            *cls.library.riko_start_chain_fixture.argtypes, ctypes.POINTER(ProcessInput),
+        ]
+        cls.library.riko_start_process_fixture.restype = ctypes.c_uint32
         cls.library.riko_start_threaded_fixture.argtypes = [
             *cls.library.riko_start_mapped_fixture.argtypes, ctypes.c_size_t,
         ]
         cls.library.riko_start_threaded_fixture.restype = ctypes.c_uint32
         cls.library.riko_probe_guest_thread.argtypes = []
         cls.library.riko_probe_guest_thread.restype = ctypes.c_uint32
+        cls.library.riko_probe_critical_section.argtypes = []
+        cls.library.riko_probe_critical_section.restype = ctypes.c_uint32
+        cls.library.riko_probe_condition_variable.argtypes = []
+        cls.library.riko_probe_condition_variable.restype = ctypes.c_uint32
         cls.library.riko_probe_static_tls_layout.argtypes = []
         cls.library.riko_probe_static_tls_layout.restype = ctypes.c_uint32
         if sys.platform == "linux":
@@ -439,7 +469,7 @@ class NativeGateway(unittest.TestCase):
 
     def test_threaded_pe_uses_stack_tls_and_heap_through_imports(self):
         names = {"GetCurrentThreadId", "GetLastError", "QueryPerformanceFrequency"}
-        imports = THREAD_SYMBOLS + TIME_SYMBOLS + XMEM_SYMBOLS + tuple(key for key in WIN32_SYMBOLS if key[1] in names)
+        imports = THREAD_SYMBOLS + TIME_SYMBOLS + WIN32_CLOCK_SYMBOLS + XMEM_SYMBOLS + tuple(key for key in WIN32_SYMBOLS if key[1] in names)
         with tempfile.TemporaryDirectory() as directory:
             fixture = Path(directory) / "thread-test.exe"
             fixture.write_bytes(make_thread_fixture(imports))
@@ -452,7 +482,9 @@ class NativeGateway(unittest.TestCase):
             with load_fixture(image, mapped, lambda base: patch_image(mapped, image, base, bindings)) as base:
                 args = base, image.entry, callbacks, len(callbacks), FILE_HOST(), 0x2000, 0x800
                 self.assertEqual(self.library.riko_start_threaded_fixture(*args, 0), E_INVALIDARG)
+                started = time.monotonic()
                 self.assertEqual(self.library.riko_start_threaded_fixture(*args, 1024 * 1024), S_OK)
+                self.assertGreaterEqual(time.monotonic() - started, 0.019)
                 observed = ctypes.string_at(base + 0x2340, 44)
                 thread, stack, tls, zero, hertz, freed = struct.unpack("<I4xQQQQI", observed)
                 self.assertNotEqual(thread, threading.get_native_id())
@@ -465,6 +497,12 @@ class NativeGateway(unittest.TestCase):
                 expected = 116_444_736_000_000_000 + time.time_ns() // 100
                 self.assertLess(abs(expected - coarse), 30_000_000)
                 self.assertLess(abs(expected - precise), 30_000_000)
+                year, month, dow, day, h, m, second, millis = struct.unpack(
+                    "<8H", ctypes.string_at(base + 0x23a0, 16),
+                )
+                observed_utc = datetime(year, month, day, h, m, second, millis * 1000, tzinfo=timezone.utc)
+                self.assertLess(abs((datetime.now(timezone.utc) - observed_utc).total_seconds()), 3)
+                self.assertEqual(dow, (observed_utc.weekday() + 1) % 7)
                 magic, unsupported, error = struct.unpack("<4s4xQI", ctypes.string_at(base + 0x2388, 20))
                 self.assertEqual((magic, unsupported, error), (b"RIKO", 0, 50))
                 self.assertEqual(ctypes.c_uint32.from_address(base + 0x2000).value, 45)
@@ -576,7 +614,8 @@ class NativeGateway(unittest.TestCase):
             root = Path(directory)
             library, executable = root / "fixture.dll", root / "main.exe"
             library.write_bytes(make_export_library())
-            executable.write_bytes(make_module_lookup_fixture(MODULE_SYMBOLS))
+            imports = (MODULE_SYMBOLS[0], ("KERNEL32.dll", "GetModuleHandleW"), ("KERNEL32.dll", "GetProcAddress"))
+            executable.write_bytes(make_module_lookup_fixture(imports))
             module, dll_bytes = map_library(library)
             image, exe_bytes = map_image(executable)
             check_code_targets(module, module.exports["Hash"].rva)
@@ -618,6 +657,162 @@ class NativeGateway(unittest.TestCase):
                     values = struct.unpack("<5Q", ctypes.string_at(exe_base + 0x2340, 40))
                     self.assertEqual(values, (exe_base, dll_base, target, target, 0))
                     self.assertEqual(guest_errors, [127])
+
+    def test_native_math_uses_xmm_arguments_and_returns(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "math-test.exe"
+            values = ((-1.5, 0), (2.75, 0), (-1.5, 0), (2.25, 0),
+                      (-0.25, 0), (3.9, 0), (-2.5, 0), (2.5, 0),
+                      (-0.0, 0), (-3.25, 0), (3.0, -0.0), (-3.0, 0.0),
+                      (-9.0, 0), (9.0, 0))
+            operands = tuple((value, sign, bool(index % 2)) for index, (value, sign) in enumerate(values))
+            imports = CRT_MATH_SYMBOLS + (CRT_SYMBOLS[2],)
+            path.write_bytes(make_math_fixture(imports, operands))
+            image, mapped = map_image(path)
+            check_code_targets(image, image.entry)
+            exports = win32_bindings(self.library.riko_win32_export, crt=True)
+            bindings = resolve_imports(image.imports, exports)
+            empty = (ctypes.c_size_t * 0)()
+            with load_fixture(image, mapped, lambda base: patch_image(mapped, image, base, bindings)) as base:
+                rc = self.library.riko_start_mapped_fixture(base, image.entry, empty, 0, FILE_HOST(), 0x2000, 0x800)
+                self.assertEqual(rc, 33)
+                actual = tuple(struct.unpack("f" if single else "d", ctypes.string_at(base + 0x2340 + index * 8,
+                                                                                     4 if single else 8))[0]
+                               for index, (_, _, single) in enumerate(operands))
+                self.assertEqual(actual[:12], (-2., 2., -1., 3., -0., 3., -3., 3., 0., 3.25, -3., 3.))
+                self.assertEqual(math.copysign(1, actual[4]), -1.)
+                self.assertEqual(math.copysign(1, actual[8]), 1.)
+                self.assertTrue(math.isnan(actual[12]))
+                self.assertEqual(actual[13], 3.)
+
+    def test_library_attach_precedes_exe_and_dependency_failure_stops_entry(self):
+        for failure in (False, True):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+                root = Path(directory)
+                exports = win32_bindings(self.library.riko_win32_export)
+                initializers, bases, tls_arrays = [], [], []
+                for index in range(2):
+                    path = root / f"dependency-{index}.dll"
+                    path.write_bytes(make_initialized_library(depends=index == 1, fail=index == 1 and failure))
+                    image, mapped = map_library(path)
+                    check_code_targets(image, image.entry, *image.tls.callbacks, image.exports["Hash"].rva)
+                    bindings = resolve_imports(image.imports, exports)
+                    base = stack.enter_context(load_fixture(
+                        image, mapped, lambda address: patch_image(mapped, image, address, bindings),
+                    ))
+                    bases.append(base)
+                    tls_arrays.append((ctypes.c_size_t * len(image.tls.callbacks))(*image.tls.callbacks))
+                    initializers.append(ModuleInitializer(base, image.entry, tls_arrays[-1], len(tls_arrays[-1]),
+                                                          0x2000, 0x200))
+                    exports["fixture.dll", "Hash"] = base + image.exports["Hash"].rva
+
+                path = root / "main.exe"
+                path.write_bytes(make_fixture())
+                image, mapped = map_image(path)
+                check_code_targets(image, image.entry, *image.tls.callbacks)
+                bindings = resolve_imports(image.imports, exports)
+                callbacks = (ctypes.c_size_t * len(image.tls.callbacks))(*image.tls.callbacks)
+                library_table = (ModuleInitializer * len(initializers))(*initializers)
+                with load_fixture(image, mapped, lambda base: patch_image(mapped, image, base, bindings)) as base:
+                    rc = self.library.riko_start_chain_fixture(
+                        base, image.entry, callbacks, len(callbacks), FILE_HOST(), 0x2000, 0x200,
+                        library_table, len(library_table),
+                    )
+                    self.assertEqual(rc, 0x8007045A if failure else 0x4711)
+                    self.assertEqual(ctypes.c_uint32.from_address(base + 0x2000).value, 0 if failure else 45)
+                    for dll_base in bases:
+                        self.assertEqual(struct.unpack("<II", ctypes.string_at(dll_base + 0x2010, 8)),
+                                         (0x4711, 1))
+
+    def test_crt_startup_uses_explicit_command_line_argv_and_environment(self):
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            path = Path(directory) / "process-test.exe"
+            path.write_bytes(make_process_fixture(PROCESS_SYMBOLS))
+            image, mapped = map_image(path)
+            exports = win32_bindings(self.library.riko_win32_export, crt=True)
+            bindings = resolve_imports(image.imports, exports)
+            dll_path = path.with_suffix(".dll")
+            dll_path.write_bytes(make_process_library(PROCESS_SYMBOLS[1:3]))
+            dll, dll_bytes = map_library(dll_path)
+            check_code_targets(dll, dll.entry, *dll.tls.callbacks)
+            dll_bindings = resolve_imports(dll.imports, exports)
+            dll_base = stack.enter_context(load_fixture(
+                dll, dll_bytes, lambda base: patch_image(dll_bytes, dll, base, dll_bindings),
+            ))
+            callbacks = (ctypes.c_size_t * 0)()
+            dll_callbacks = (ctypes.c_size_t * len(dll.tls.callbacks))(*dll.tls.callbacks)
+            modules = (ModuleInitializer * 1)(
+                ModuleInitializer(dll_base, dll.entry, dll_callbacks, len(dll_callbacks), 0x2000, 0x800),
+            )
+            check_code_targets(image, image.entry)
+            argv = b"example.exe\0--local\0"
+            env = b"RIKO=one\0"
+            command_line = b"example.exe --local"
+            strings = [ctypes.create_string_buffer(part) for part in (argv, env, command_line)]
+            params = ProcessInput(ctypes.addressof(strings[0]), len(argv), ctypes.addressof(strings[1]), len(env),
+                                  ctypes.addressof(strings[2]), len(command_line))
+            with load_fixture(image, mapped, lambda base: patch_image(mapped, image, base, bindings)) as base:
+                launch = base, image.entry, callbacks, 0, FILE_HOST(), 0x2000, 0x800, modules, len(modules)
+                rc = self.library.riko_start_process_fixture(*launch, ctypes.byref(params))
+                self.assertEqual(rc, S_OK)
+                self.assertEqual(ctypes.c_uint32.from_address(dll_base + 0x2000).value, 45)
+                data = ctypes.string_at(base + 0x2340, 56)
+                actual = struct.unpack("<8sIIQ8sI4x8sII", data)
+                self.assertEqual(actual, (b"example.", 0, 2, 0, b"--local\0", 0, b"RIKO=one", 22, 22))
+                params.argv_bytes -= 1  # Missing final NUL is rejected before guest entry.
+                self.assertEqual(self.library.riko_start_process_fixture(*launch, ctypes.byref(params)), E_INVALIDARG)
+
+    def test_native_c_locale_predicates_and_case_conversion(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "ctype-test.exe"
+            calls = (("isalnum", ord("9")), ("isalpha", ord("Z")), ("isdigit", -1),
+                     ("islower", ord("A")), ("isupper", ord("A")), ("isspace", 11),
+                     ("isspace", 28), ("isxdigit", ord("f")), ("isxdigit", ord("g")),
+                     ("tolower", ord("R")), ("toupper", ord("i")), ("toupper", -1), ("isalpha", 0xe7))
+            path.write_bytes(make_ctype_fixture(CRT_CTYPE_SYMBOLS, calls))
+            image, mapped = map_image(path)
+            check_code_targets(image, image.entry)
+            bindings = resolve_imports(image.imports, win32_bindings(self.library.riko_win32_export, crt=True))
+            empty = (ctypes.c_size_t * 0)()
+            with load_fixture(image, mapped, lambda base: patch_image(mapped, image, base, bindings)) as base:
+                rc = self.library.riko_start_mapped_fixture(base, image.entry, empty, 0, FILE_HOST(), 0x2000, 0x800)
+                self.assertEqual(rc, S_OK)
+                data = ctypes.string_at(base + 0x2340, len(calls) * 4)
+                self.assertEqual(struct.unpack("<13i", data), (1, 1, 0, 0, 1, 1, 0, 1, 0, 114, 73, -1, 0))
+
+    def test_native_critical_sections_are_recursive_and_scope_owned(self):
+        self.assertEqual(self.library.riko_probe_critical_section(), 1)
+        aliases = {"InitializeCriticalSection", "EnterCriticalSection", "LeaveCriticalSection", "DeleteCriticalSection"}
+        imports = tuple(("kernel32.dll" if symbol in aliases else dll, symbol) for dll, symbol in SYNC_SYMBOLS)
+        imports += (("kernel32.dll", "GetLastError"),)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "sync-test.exe"
+            path.write_bytes(make_critical_section_fixture(imports))
+            image, mapped = map_image(path)
+            check_code_targets(image, image.entry)
+            bindings = resolve_imports(image.imports, win32_bindings(self.library.riko_win32_export, sync=True))
+            empty = (ctypes.c_size_t * 0)()
+            with load_fixture(image, mapped, lambda base: patch_image(mapped, image, base, bindings)) as base:
+                rc = self.library.riko_start_mapped_fixture(base, image.entry, empty, 0, FILE_HOST(), 0x2000, 0x800)
+                self.assertEqual(rc, S_OK)
+                data = ctypes.string_at(base + 0x2340, 20)
+                self.assertEqual(struct.unpack("<5I", data), (1, 0, 87, 1, 1))
+
+    def test_native_conditions_wake_and_reacquire_the_critical_section(self):
+        self.assertEqual(self.library.riko_probe_condition_variable(), 1)
+        imports = SYNC_SYMBOLS + CONDITION_SYMBOLS + (("kernel32.dll", "GetLastError"),)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "condition-test.exe"
+            path.write_bytes(make_condition_fixture(imports))
+            image, mapped = map_image(path)
+            check_code_targets(image, image.entry)
+            bindings = resolve_imports(image.imports, win32_bindings(self.library.riko_win32_export, sync=True))
+            empty = (ctypes.c_size_t * 0)()
+            with load_fixture(image, mapped, lambda base: patch_image(mapped, image, base, bindings)) as base:
+                rc = self.library.riko_start_mapped_fixture(base, image.entry, empty, 0, FILE_HOST(), 0x2000, 0x800)
+                self.assertEqual(rc, S_OK)
+                data = ctypes.string_at(base + 0x2340, 16)
+                self.assertEqual(struct.unpack("<4I", data), (0, 1460, 0, 87))
 
     def test_native_pe_file_calls_use_mapped_guest_buffers(self):
         with tempfile.TemporaryDirectory() as directory:

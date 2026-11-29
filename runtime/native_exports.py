@@ -79,17 +79,67 @@ MODULE_SYMBOLS = tuple(("api-ms-win-core-libraryloader-l1-2-0.dll", name)
                        for name in ("GetModuleHandleA", "GetModuleHandleW", "GetProcAddress"))
 
 
+CRT_MATH_SYMBOLS = tuple(("api-ms-win-crt-math-l1-1-0.dll", name) for name in (
+    "floor", "floorf", "ceil", "ceilf", "trunc", "truncf", "round", "roundf",
+    "fabs", "fabsf", "copysign", "copysignf", "sqrt", "sqrtf",
+))
+
+
+WIN32_CLOCK_SYMBOLS = (
+    ("api-ms-win-core-synch-l1-2-0.dll", "Sleep"),
+    ("api-ms-win-core-sysinfo-l1-1-0.dll", "GetSystemTime"),
+)
+
+
+PROCESS_SYMBOLS = (
+    ("api-ms-win-core-processenvironment-l1-1-0.dll", "GetCommandLineA"),
+    (CRT_RUNTIME_API, "_configure_narrow_argv"),
+    (CRT_RUNTIME_API, "__p___argc"),
+    (CRT_RUNTIME_API, "__p___argv"),
+    (CRT_RUNTIME_API, "_initialize_narrow_environment"),
+    (CRT_RUNTIME_API, "_get_initial_narrow_environment"),
+    (CRT_RUNTIME_API, "_get_errno"),
+)
+
+
+CRT_CTYPE_SYMBOLS = tuple(("api-ms-win-crt-string-l1-1-0.dll", name) for name in (
+    "isalnum", "isalpha", "isdigit", "islower", "isupper", "isspace", "isxdigit", "tolower", "toupper",
+))
+SYNC_SYMBOLS = tuple(("api-ms-win-core-synch-l1-1-0.dll", name) for name in (
+    "InitializeCriticalSection", "InitializeCriticalSectionAndSpinCount", "InitializeCriticalSectionEx",
+    "EnterCriticalSection", "TryEnterCriticalSection", "LeaveCriticalSection", "DeleteCriticalSection",
+))
+
+
+CONDITION_SYMBOLS = tuple(("api-ms-win-core-synch-l1-2-0.dll", name) for name in (
+    "InitializeConditionVariable", "SleepConditionVariableCS", "WakeConditionVariable", "WakeAllConditionVariable",
+))
+
+
+# Explicit equivalent entries used by title DLLs. No provider-agnostic name fallback.
+_KERNEL32_EXPORTS = frozenset({
+    "GetCurrentProcessId", "GetCurrentThreadId", "GetCurrentProcess", "GetLastError",
+    "GetSystemTimeAsFileTime", "QueryPerformanceCounter", "CreateFileW", "ReadFile", "CloseHandle",
+    "GetModuleHandleW", "GetProcAddress", "RtlLookupFunctionEntry",
+    "InitializeCriticalSection", "EnterCriticalSection", "LeaveCriticalSection", "DeleteCriticalSection",
+    "WakeAllConditionVariable",
+})
+NATIVE_ALIASES = {("kernel32.dll", key[1]): key
+                  for key in WIN32_SYMBOLS + TIME_SYMBOLS + FILE_SYMBOLS + MODULE_SYMBOLS + SYNC_SYMBOLS + CONDITION_SYMBOLS
+                  + (CURRENT_PROCESS_SYMBOL, UNWIND_LOOKUP) if key[1] in _KERNEL32_EXPORTS}
+
+
 KNOWN_NATIVE_IMPORTS = frozenset(
     WIN32_SYMBOLS + FILE_SYMBOLS + THREAD_SYMBOLS + TIME_SYMBOLS + XMEM_SYMBOLS
-    + VMEM_SYMBOLS + PHYSICAL_SYMBOLS + CRT_SYMBOLS + MODULE_SYMBOLS + (VMEM_QUERY_SYMBOL, CURRENT_PROCESS_SYMBOL, UNWIND_LOOKUP)
-)
+    + VMEM_SYMBOLS + PHYSICAL_SYMBOLS + CRT_SYMBOLS + CRT_MATH_SYMBOLS + CRT_CTYPE_SYMBOLS + MODULE_SYMBOLS + SYNC_SYMBOLS + CONDITION_SYMBOLS + WIN32_CLOCK_SYMBOLS + PROCESS_SYMBOLS + (VMEM_QUERY_SYMBOL, CURRENT_PROCESS_SYMBOL, UNWIND_LOOKUP)
+) | NATIVE_ALIASES.keys()
 FIXTURE_ONLY_IMPORTS = frozenset({("xcrdapi.dll", "DStorageGetFactory")})
 
 
-def win32_bindings(lookup, *, files=False, thread=False, xmem=False, vmem=False, crt=False, unwind=False, modules=False):
+def win32_bindings(lookup, *, files=False, thread=False, xmem=False, vmem=False, crt=False, unwind=False, modules=False, sync=False):
     """Convert the native export IDs into named IAT targets."""
     bindings = {}
-    groups = [(1, WIN32_SYMBOLS), (19, TIME_SYMBOLS), (29, (CURRENT_PROCESS_SYMBOL,))]
+    groups = [(1, WIN32_SYMBOLS), (19, TIME_SYMBOLS), (29, (CURRENT_PROCESS_SYMBOL,)), (55, WIN32_CLOCK_SYMBOLS)]
     if files:
         groups.append((7, FILE_SYMBOLS))
     if thread:
@@ -99,15 +149,18 @@ def win32_bindings(lookup, *, files=False, thread=False, xmem=False, vmem=False,
     if vmem:
         groups.extend(((24, VMEM_SYMBOLS), (28, (VMEM_QUERY_SYMBOL,))))
     if crt:
-        groups.append((30, CRT_SYMBOLS))
+        groups.extend(((30, CRT_SYMBOLS), (41, CRT_MATH_SYMBOLS), (57, PROCESS_SYMBOLS), (64, CRT_CTYPE_SYMBOLS)))
     if unwind:
         groups.append((37, (UNWIND_LOOKUP,)))
     if modules:
         groups.append((38, MODULE_SYMBOLS))
+    if sync:
+        groups.extend(((73, SYNC_SYMBOLS), (80, CONDITION_SYMBOLS)))
     for start, symbols in groups:
         for index, key in enumerate(symbols, start):
             address = lookup(index)
             if type(address) is not int or not 0 < address < 1 << 64:
                 raise ValueError(f"Native runtime export missing: {key[1]}")
             bindings[key] = address
+    bindings.update({alias: bindings[key] for alias, key in NATIVE_ALIASES.items() if key in bindings})
     return bindings

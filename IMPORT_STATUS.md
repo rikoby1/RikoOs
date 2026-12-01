@@ -2,6 +2,8 @@
 
 ## Duraklatma özeti
 
+Taşınabilir kurtarma kontrol noktası sağlayıcı kodunu değiştirmiyor. Son kayıtlı sayım ve bağımsız uygulama kanıtı aşağıda. [Başka bir makinede doğrulama](RESTORE.md)
+
 Son kayıtlı salt okunur ölçüm, 587 doğrudan EXE ve yedi bitişik DLL'de 599 kayıt içeriyor. Sağlayıcısız kayıtlar 240 doğrudan ve 246 bağlı. Sınırlı Scarlett grafik davranışları da hesaba katılınca genel açık 242 doğrudan ve 247 bağlı. P0 yükleyici/CRT/TLS/istisna grubu 14 doğrudan ve 51 bağlı kayıt. Aşağıdaki eski ölçümler tarihsel kontrol noktalarıdır.
 
 | Alan | Bağımsız uygulamada doğrulanan kapsam | Açık davranış |

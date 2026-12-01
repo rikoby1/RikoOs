@@ -2,6 +2,8 @@
 
 Development is paused. This is the source-only shutdown checkpoint.
 
+The recovery guide records clean setup commands, optional dependency revisions and a Git bundle restore path. [Restore and build](RESTORE.md)
+
 ## Verified on Windows AMD64
 
 - Development checkpoint: 119 Python tests passed and 2 skipped. The source candidate passed 118 and skipped 2 after omitting a local title-analysis fixture. Native gateway: 61 passed and 2 skipped in each checkout. Hardware probe fixtures: 3 passed. Live-system fixtures: 13 passed.

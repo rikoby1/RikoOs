@@ -22,6 +22,8 @@ The scoped PE launcher supports trusted test applications with a declared depend
 
 ## Develop and test
 
+See [RESTORE.md](RESTORE.md) for a clean checkout, Debian and Windows setup commands, and pinned optional library revisions.
+
 The project targets a Ryzen 7 4800H, 16 GiB RAM, Radeon integrated graphics and an RTX 3050 Laptop GPU with 4 GiB VRAM. Minimum gameplay requirements are unknown. Native tests use an x86-64 Linux or Windows host with Python 3.10+ and Rust 1.85 or newer. Graphics tests also require CMake 3.20+, a C++17 compiler, Vulkan 1.1 headers, loader and driver, `glslc`, `spirv-val` and the Khronos validation layer. The root-signature probe additionally requires `dxc`.
 
 Run from the repository root. These tests use project fixtures and require no game files.

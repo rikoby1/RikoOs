@@ -4,7 +4,7 @@ from pathlib import Path
 import stat
 
 from .import_inventory import category
-from .native_exports import FIXTURE_ONLY_IMPORTS, KNOWN_NATIVE_IMPORTS, NATIVE_ALIASES
+from .native_exports import BOUNDED_NATIVE_IMPORTS, FIXTURE_ONLY_IMPORTS, KNOWN_NATIVE_IMPORTS, NATIVE_ALIASES
 from .pe_image import read_library
 
 
@@ -108,6 +108,8 @@ def dependency_report(path, image, *, details=False):
                 return "native_alias" if key in NATIVE_ALIASES else "native_candidate"
             if key in FIXTURE_ONLY_IMPORTS:
                 return "fixture_only"
+            if key in BOUNDED_NATIVE_IMPORTS:
+                return "bounded_native"
             library = open_module(dll)
             if library is None:
                 return "missing_provider"

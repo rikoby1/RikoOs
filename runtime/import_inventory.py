@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 from .guest import SystemCalls
+from .file_calls import CREATE_FILE2
 from .native_exports import (CURRENT_PROCESS_SYMBOL, FILE_SYMBOLS, PHYSICAL_SYMBOLS, THREAD_SYMBOLS,
                              TIME_SYMBOLS, VMEM_QUERY_SYMBOL, VMEM_SYMBOLS, WIN32_SYMBOLS, XMEM_SYMBOLS)
 from .pe_image import read_image
@@ -38,7 +39,7 @@ def summarize(imports):
     dll_counts = Counter(category(dll) for dll in {i.dll.lower() for i in imports})
     covered = SystemCalls(None).exports
     native_exports = set(WIN32_SYMBOLS + TIME_SYMBOLS + (CURRENT_PROCESS_SYMBOL,))
-    file_exports = set(FILE_SYMBOLS)
+    file_exports = set(FILE_SYMBOLS) | {CREATE_FILE2}
     thread_exports = set(THREAD_SYMBOLS)
     xmem_exports = set(XMEM_SYMBOLS + PHYSICAL_SYMBOLS)
     vmem_exports = set(VMEM_SYMBOLS + (VMEM_QUERY_SYMBOL,))

@@ -1,5 +1,7 @@
 # RikoOS Native
 
+Development is paused. This checkpoint preserves the source, test fixtures and known gaps for a later restart. [Project status](PROJECT_STATE.md)
+
 RikoOS Native is an experimental Linux and Vulkan compatibility project for Xbox Series X|S software on x86-64 PCs. Its long-term goal is accurate, stable local Grand Theft Auto VI story-mode gameplay from a dedicated USB live system, using a native runtime without Windows, Wine or Proton. **Actual GTA VI gameplay has not been verified.** There is no verified in-game frame, FPS, input, audio or save/load result.
 
 This independent project distributes source code, build recipes and synthetic fixtures. It is unaffiliated with Rockstar Games, Microsoft or Xbox.
@@ -12,9 +14,11 @@ This independent project distributes source code, build recipes and synthetic fi
 | Same physical Linux session | The console automatically detected the external USB SSD and located the local GTA VI directory. AMD RADV and NVIDIA RTX 3050 Laptop NVK were usable. The Vulkan reference test exited 0 with zero validation errors. Idle RAM was about 900 MiB. | These operator-reported results cover the console, storage discovery and a synthetic Vulkan probe. The launch screen reported the missing Scarlett runtime. |
 | Windows AMD64, Radeon and RTX 3050 Laptop GPU | The integrated DirectStorage, RDNA2 and Vulkan test matched 12,288 pixels per GPU with zero validation errors. Each of two wrong-lane controls changed 3,456 pixels on NVIDIA. | Synthetic storage loads shader and draw records. A Wave64 compute stage reads both halves and writes the indirect buffer for two pipelines with separate descriptors. This integrated checkpoint still needs Linux verification. |
 
-The Windows source publication check passed 105 Python, 45 native gateway, three probe and 11 live-system tests. Six tests were skipped across those suites.
+The Windows shutdown check passed 119 Python, 61 native gateway, three probe and 13 live-system tests. Four platform-specific cases were skipped. The DirectStorage, RDNA2 and Vulkan integration passed on Radeon and RTX 3050 with zero validation errors. An independent Win64 Scarlett client returned zero on RTX 3050 after creating the scoped base 2.4 device and testing two root-signature versions. The latest changes still need Debian verification. Earlier operator reports cover WSL with llvmpipe and the physical USB checks above.
 
-The static inventory contains **587 direct import records** and **599 records across seven adjacent DLLs**. It found **326 direct static candidates** (120 native names and 206 adjacent exports), one partial storage provider and **260 unresolved direct records**. The adjacent DLL chain has **275 unresolved records**. Static name or ordinal matches are tracked separately from independently tested behavior and title-level behavior. [Import inventory](IMPORT_STATUS.md)
+The latest recorded static inventory contains **587 direct import records** and **599 records across seven adjacent DLLs**. It counts **240 direct and 246 adjacent records without a provider**, or **242 direct and 247 adjacent compatibility gaps** when limited Scarlett graphics providers are included. The P0 startup group accounts for 14 direct and 51 adjacent gaps. Static matches, independent application tests and title-level evidence have separate statuses. [Import inventory](IMPORT_STATUS.md)
+
+The scoped PE launcher supports trusted test applications with a declared dependency graph, startup checks, owned DLL and CRT/TLS state, and optional storage and graphics services. Desktop D3D12/DXGI fixtures cover resource and command submission, fence events and Vulkan presentation. The Scarlett base-device path lacks the console GPU virtual address contract and command ABI. General SEH/FH4 continuation, the title's graphics and media pipeline, and actual gameplay remain open.
 
 ## Develop and test
 

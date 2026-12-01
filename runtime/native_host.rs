@@ -22,6 +22,14 @@ pub fn with_dispatch<T>(callback: Option<HostCall>, run: impl FnOnce() -> T) -> 
     run()
 }
 
+pub(super) fn current_dispatch() -> Option<HostCall> {
+    DISPATCH.with(Cell::get)
+}
+
+pub(super) extern "win64" fn application_call(op: u32, a: u64, b: u64, c: u64, d: u64) -> u64 {
+    invoke(231, &[op.into(), a, b, c, d], 0x8000_4001)
+}
+
 pub fn invoke(operation: u32, args: &[u64], failure: u64) -> u64 {
     let Some(dispatch) = DISPATCH.with(Cell::get) else {
         super::native_win32::set_last_error(50);

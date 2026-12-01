@@ -87,6 +87,11 @@ pub fn scope<T>(run: impl FnOnce() -> T) -> T {
     with_registry(Registry::default(), run)
 }
 
+pub(super) fn attach_worker<T>(run: impl FnOnce() -> T + Send) -> Option<impl FnOnce() -> T + Send> {
+    let process = registry()?;
+    Some(move || with_registry(process, run))
+}
+
 fn registry() -> Option<Registry> {
     ACTIVE.with(|active| active.borrow().clone())
 }
@@ -95,6 +100,10 @@ pub fn replace_unhandled_filter(callback: usize) -> Option<usize> {
     let registry = registry()?;
     let mut active = registry.lock().unwrap();
     Some(std::mem::replace(&mut active.unhandled_filter, callback))
+}
+
+pub fn unhandled_filter() -> Option<usize> {
+    Some(registry()?.lock().unwrap().unhandled_filter)
 }
 
 fn section(address: usize) -> Option<Arc<Section>> {

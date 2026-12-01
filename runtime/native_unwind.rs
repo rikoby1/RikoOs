@@ -31,6 +31,7 @@ struct FunctionTable {
 thread_local! {
     static ACTIVE: RefCell<Vec<FunctionTable>> = const { RefCell::new(Vec::new()) };
     static STACK_CEILING: Cell<usize> = const { Cell::new(0) };
+    static FILTER_ACTIVE: Cell<bool> = const { Cell::new(false) };
 }
 
 struct Restore(Vec<FunctionTable>);
@@ -142,6 +143,12 @@ pub unsafe fn copy_stack(rsp: usize, output: *mut u8, length: usize) -> u32 {
     0
 }
 
+pub unsafe fn snapshot_live_stack(rsp: usize, output: *mut u8, capacity: usize) -> usize {
+    let ceiling = STACK_CEILING.with(Cell::get);
+    let length = ceiling.saturating_sub(rsp).min(capacity).min(64 * 1024);
+    if unsafe { copy_stack(rsp, output, length) } == 0 { length } else { 0 }
+}
+
 fn module_for(pc: usize) -> Option<FunctionTable> {
     ACTIVE.with(|active| {
         let tables = active.borrow();
@@ -197,7 +204,8 @@ extern "win64" fn virtual_unwind(
     establisher: usize,
     context_pointers: usize,
 ) -> usize {
-    if handler_type > 2 || context_pointers != 0 {
+    const POINTER_TABLE_SIZE: usize = 32 * size_of::<usize>();
+    if handler_type > 2 {
         native_win32::set_last_error(50);
         return 0;
     }
@@ -205,15 +213,17 @@ extern "win64" fn virtual_unwind(
         || !native_win32::writable(context, size_of::<Context>())
         || !native_win32::writable(handler_data, 8)
         || !native_win32::writable(establisher, 8)
+        || (context_pointers != 0
+            && (context_pointers % 8 != 0 || !native_win32::writable(context_pointers, POINTER_TABLE_SIZE)))
     {
         native_win32::set_last_error(998);
         return 0;
     }
-    let context_end = context + size_of::<Context>();
-    if (context < handler_data + 8 && handler_data < context_end)
-        || (context < establisher + 8 && establisher < context_end)
-        || handler_data.abs_diff(establisher) < 8
-    {
+    let outputs = [(context, size_of::<Context>()), (handler_data, 8), (establisher, 8),
+                   (context_pointers, POINTER_TABLE_SIZE)];
+    if outputs.iter().enumerate().any(|(i, &(start, size))| {
+        start != 0 && outputs[..i].iter().any(|&(other, len)| start < other + len && other < start + size)
+    }) {
         native_win32::set_last_error(87);
         return 0;
     }
@@ -248,6 +258,7 @@ pub struct HandlerInput {
     pub arguments: [usize; 15],
     pub exception_context: *const Context,
     pub frame_context: *const Context,
+    pub target_pc: usize,
 }
 
 #[repr(C)]
@@ -259,6 +270,12 @@ struct ExceptionRecord {
     argument_count: u32,
     padding: u32,
     arguments: [usize; 15],
+}
+
+#[repr(C)]
+struct ExceptionPointers {
+    record: *mut ExceptionRecord,
+    context: *mut Context,
 }
 
 #[repr(C, align(16))]
@@ -287,6 +304,72 @@ const _: () = {
     assert!(size_of::<DispatcherContext>() == 80);
 };
 
+extern "win64" fn scoped_unhandled_exception_filter(pointers: usize) -> i32 {
+    const SEARCH: i32 = 0;
+    const NOACCESS: u32 = 998;
+    const INVALID: u32 = 87;
+    const UNSUPPORTED: u32 = 50;
+    let fail = |code| {
+        native_win32::set_last_error(code);
+        SEARCH
+    };
+    if pointers % 8 != 0 || !native_win32::writable(pointers, size_of::<ExceptionPointers>()) {
+        return fail(NOACCESS);
+    }
+    let inputs = unsafe { &*(pointers as *const ExceptionPointers) };
+    let record = inputs.record as usize;
+    let context = inputs.context as usize;
+    if record % 8 != 0 || context % 16 != 0
+        || !native_win32::writable(record, size_of::<ExceptionRecord>())
+        || !native_win32::writable(context, size_of::<Context>())
+    {
+        return fail(NOACCESS);
+    }
+    let spans = [(pointers, size_of::<ExceptionPointers>()), (record, size_of::<ExceptionRecord>()),
+                 (context, size_of::<Context>())];
+    if spans.iter().enumerate().any(|(i, &(start, size))| {
+        spans[..i].iter().any(|&(other, len)| start < other + len && other < start + size)
+    }) {
+        return fail(INVALID);
+    }
+    let noncontinuable;
+    {
+        let record = unsafe { &*inputs.record };
+        let context = unsafe { &*inputs.context };
+        let context_flags = u32::from_le_bytes(context.bytes[48..52].try_into().unwrap());
+        if record.nested != 0 || record.argument_count > 15 || record.flags & !1 != 0
+            || record.address == 0 || context_flags & 0x0010_0001 != 0x0010_0001
+            || context.bytes[248..256] == [0; 8] || context.bytes[152..160] == [0; 8]
+        {
+            return fail(INVALID);
+        }
+        noncontinuable = record.flags & 1 != 0;
+    }
+    let Some(handler) = super::native_sync::unhandled_filter() else {
+        return fail(UNSUPPORTED);
+    };
+    if !super::native_crt::owned_callback(handler) {
+        return fail(UNSUPPORTED);
+    }
+    if FILTER_ACTIVE.with(|active| active.replace(true)) {
+        return fail(UNSUPPORTED);
+    }
+    struct RestoreFilter;
+    impl Drop for RestoreFilter {
+        fn drop(&mut self) {
+            FILTER_ACTIVE.with(|active| active.set(false));
+        }
+    }
+    let _restore = RestoreFilter;
+    let filter: extern "win64" fn(usize) -> i32 = unsafe { std::mem::transmute(handler) };
+    let disposition = filter(pointers);
+    match disposition {
+        -1 if !noncontinuable => -1,
+        0 | 1 => disposition,
+        _ => fail(INVALID),
+    }
+}
+
 /// # Safety
 /// This is an invocation boundary for sealed synthetic code. A caller must
 /// validate code and metadata targets. Both context pointers must be readable
@@ -295,6 +378,12 @@ pub unsafe fn call_handler_fixture(input: &HandlerInput) -> u32 {
     const INVALID: u32 = 0x8007_0057;
     const BAD_DISPOSITION: u32 = 0xc000_0026;
     const NONCONTINUABLE: u32 = 0xc000_0025;
+    const UNWINDING: u32 = 2;
+    const EXIT_UNWIND: u32 = 4;
+    const TARGET_UNWIND: u32 = 0x20;
+    let unwind = input.flags & UNWINDING != 0;
+    let exit = input.flags & EXIT_UNWIND != 0;
+    let target = input.flags & TARGET_UNWIND != 0;
     let Some(image_end) = input.image_base.checked_add(input.image_size) else {
         return INVALID;
     };
@@ -311,7 +400,10 @@ pub unsafe fn call_handler_fixture(input: &HandlerInput) -> u32 {
             .checked_add(ENTRY_SIZE)
             .is_none_or(|end| end > image.end)
         || input.frame == 0
-        || input.flags & !3 != 0
+        || input.flags & !(1 | UNWINDING | EXIT_UNWIND | TARGET_UNWIND) != 0
+        || ((exit || target) && !unwind)
+        || (target && input.target_pc == 0)
+        || (input.target_pc != 0 && (!unwind || exit || !code.contains(&input.target_pc)))
         || input.argument_count as usize > input.arguments.len()
     {
         return INVALID;
@@ -359,7 +451,7 @@ pub unsafe fn call_handler_fixture(input: &HandlerInput) -> u32 {
         image_base: input.image_base,
         function_entry: input.function_entry,
         establisher_frame: input.frame,
-        target_pc: 0,
+        target_pc: input.target_pc,
         context: dispatcher_context,
         handler: input.handler,
         handler_data: input.handler_data,
@@ -388,6 +480,7 @@ pub fn address(id: u32) -> usize {
         37 => lookup as extern "win64" fn(usize, usize, usize) -> usize as usize,
         172 => riko_capture_guest_context as *const () as usize,
         173 => virtual_unwind as *const () as usize,
+        226 => scoped_unhandled_exception_filter as *const () as usize,
         119 => pc_to_file_header as extern "win64" fn(usize, usize) -> usize as usize,
         _ => 0,
     }

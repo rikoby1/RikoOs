@@ -83,6 +83,33 @@ unsafe extern "win64" fn atoll(source: *const u8) -> i64 {
     unsafe { strtoll(source, ptr::null_mut(), 10) }
 }
 
+unsafe extern "win64" fn itoa(value: i32, output: *mut u8, radix: i32) -> *mut u8 {
+    if output.is_null() || !(2..=36).contains(&radix) {
+        native_crt::set_errno(EINVAL);
+        return ptr::null_mut();
+    }
+    let negative = radix == 10 && value < 0;
+    let mut magnitude = if negative { value.unsigned_abs() } else { value as u32 };
+    let radix = radix as u32;
+    let mut buffer = [0; 33];
+    let mut start = buffer.len() - 1;
+    let digits = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    loop {
+        start -= 1;
+        buffer[start] = digits[(magnitude % radix) as usize];
+        magnitude /= radix;
+        if magnitude == 0 {
+            break;
+        }
+    }
+    if negative {
+        start -= 1;
+        buffer[start] = b'-';
+    }
+    unsafe { ptr::copy_nonoverlapping(buffer.as_ptr().add(start), output, buffer.len() - start) };
+    output
+}
+
 pub fn address(id: u32) -> usize {
     match id {
         188 => strtol as *const () as usize,
@@ -91,6 +118,7 @@ pub fn address(id: u32) -> usize {
         191 | 193 => strtoull as *const () as usize,
         194 | 195 => atoi as *const () as usize,
         196 => atoll as *const () as usize,
+        202 => itoa as *const () as usize,
         _ => 0,
     }
 }

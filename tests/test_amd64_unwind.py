@@ -4,15 +4,38 @@ import sys
 import unittest
 
 from runtime.amd64_unwind import (Caller, FrameSite, decode_unwind_info, resolve_unwind_chain,
-                                  unwind_epilogue, unwind_prologue_or_body, walk_guest_stack)
+                                  unwind_epilogue, unwind_guest_function, unwind_prologue_or_body, walk_guest_stack)
 
 
 PUSH_AND_ALLOC = bytes((1, 5, 2, 0, 5, 0x42, 1, 0x30))
 RETURN = 0x140001234
 SAVED_RBX = 0x23456789
+FRAME_FUNCTION = bytes.fromhex("55 48 83 ec 28 48 8d 6c 24 20 90 48 8d 65 08 5d f3 c3")
+FRAME_UNWIND = bytes((1, 10, 3, 0x25, 10, 3, 5, 0x42, 1, 0x50, 0, 0))
 
 
 class UnwindTests(unittest.TestCase):
+    def test_frame_register_epilogue_restores_from_owned_stack(self):
+        image = bytearray(0x100)
+        image[0x20:0x20 + len(FRAME_FUNCTION)] = FRAME_FUNCTION
+        image[0x80:0x80 + len(FRAME_UNWIND)] = FRAME_UNWIND
+        site = FrameSite(0x400000, (0x20, 0x20 + len(FRAME_FUNCTION), 0x80),
+                         lambda rva, size: image[rva:rva + size], lambda begin, end: None)
+        stack = bytearray(80)
+        struct.pack_into("<QQ", stack, 56, SAVED_RBX, RETURN)
+        cursor = Caller(0x40002b, 0x1000, {5: 0x1030})
+        caller, handler, frame = unwind_guest_function(cursor, site, stack_base=0x1000, stack=stack)
+        self.assertEqual((caller.rip, caller.rsp, caller.registers[5]), (RETURN, 0x1048, SAVED_RBX))
+        self.assertEqual(caller.integer_slots, {5: 0x1038})
+        self.assertIsNone(handler)
+        self.assertEqual(frame, 0x1010)
+        for invalid in ({}, {5: 0xff0}, {5: 0x1050}):
+            with self.subTest(registers=invalid), self.assertRaises(ValueError):
+                unwind_guest_function(Caller(cursor.rip, cursor.rsp, invalid), site, stack_base=0x1000, stack=stack)
+        image[0x2d] = 0x63  # LEA uses RBX, which does not match the recorded frame register.
+        with self.assertRaisesRegex(ValueError, "epilogue"):
+            unwind_guest_function(cursor, site, stack_base=0x1000, stack=stack)
+
     def test_body_and_partial_prologue_restore_caller(self):
         recipe = decode_unwind_info(PUSH_AND_ALLOC)
         stack = bytearray(56)
@@ -197,6 +220,39 @@ class UnwindTests(unittest.TestCase):
                 self.assertEqual((result.rip, result.rsp, result.registers[3]),
                                  (oracle_rip, oracle_rsp, oracle_rbx))
 
+        # A frame-pointer epilogue must tolerate a dynamic stack below the fixed frame.
+        ctypes.memmove(base + 0x20, FRAME_FUNCTION, len(FRAME_FUNCTION))
+        ctypes.memmove(base + 0x80, FRAME_UNWIND, len(FRAME_UNWIND))
+        entry.end = 0x20 + len(FRAME_FUNCTION)
+        stack = ctypes.create_string_buffer(80)
+        rsp = ctypes.addressof(stack)
+        struct.pack_into("<QQ", stack, 56, SAVED_RBX, RETURN)
+        pc = base + 0x2b
+        struct.pack_into("<Q", context, 152, rsp)
+        struct.pack_into("<Q", context, 160, rsp + 48)
+        struct.pack_into("<Q", context, 248, pc)
+        self.assertIsNone(api(0, base, pc, ctypes.byref(entry), aligned,
+                              ctypes.byref(handler_data), ctypes.byref(establisher), None))
+        result = unwind_epilogue(FRAME_FUNCTION[11:], rsp=rsp, registers={5: rsp + 48},
+                                 stack_base=rsp, stack=stack.raw, frame_register=5)
+        self.assertEqual((result.rip, result.rsp, result.registers[5]), (
+            struct.unpack_from("<Q", context, 248)[0], struct.unpack_from("<Q", context, 152)[0],
+            struct.unpack_from("<Q", context, 160)[0],
+        ))
+        self.assertEqual(establisher.value, rsp + 16)
+
+        ret_imm = FRAME_FUNCTION[:-2] + bytes.fromhex("c2 10 00")
+        ctypes.memmove(base + 0x20, ret_imm, len(ret_imm))
+        entry.end = 0x20 + len(ret_imm)
+        struct.pack_into("<QQ", context, 152, rsp, rsp + 48)
+        struct.pack_into("<Q", context, 248, pc)
+        self.assertIsNone(api(0, base, pc, ctypes.byref(entry), aligned,
+                              ctypes.byref(handler_data), ctypes.byref(establisher), None))
+        result = unwind_epilogue(ret_imm[11:], rsp=rsp, registers={5: rsp + 48},
+                                 stack_base=rsp, stack=stack.raw, frame_register=5)
+        self.assertEqual(result.rsp, struct.unpack_from("<Q", context, 152)[0])
+        self.assertEqual(result.rsp, rsp + 72)
+
 
     @unittest.skipUnless(sys.platform == "win32" and ctypes.sizeof(ctypes.c_void_p) == 8,
                          "Windows AMD64 unwind reference required")
@@ -244,6 +300,8 @@ class UnwindTests(unittest.TestCase):
         options = dict(rsp=0x1000, registers={}, stack_base=0x1000, stack=stack)
         result = unwind_epilogue(bytes.fromhex("41 5f c3"), **options)
         self.assertEqual((result.rip, result.rsp, result.registers), (RETURN, 0x1010, {15: SAVED_RBX}))
-        for code in ("48 83 c4", "48 83 c4 f8 c3", "58 c3", "41", "90 c3", "53"):
+        immediate_return = unwind_epilogue(bytes.fromhex("41 5f c2 10 00"), **options)
+        self.assertEqual(immediate_return, result)
+        for code in ("48 83 c4", "48 83 c4 f8 c3", "58 c3", "41", "90 c3", "53", "c2 10"):
             with self.subTest(code=code), self.assertRaises(ValueError):
                 unwind_epilogue(bytes.fromhex(code), **options)

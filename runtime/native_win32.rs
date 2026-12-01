@@ -122,6 +122,10 @@ pub fn writable(out: usize, size: usize) -> bool {
         || super::native_vmem::writable(out, size)
 }
 
+pub(super) fn current_writable_range() -> Option<(usize, usize)> {
+    WRITABLE.with(Cell::get)
+}
+
 fn write_integer(out: usize, value: u64) -> i32 {
     if !writable(out, 8) {
         set_last_error(998); // ERROR_NOACCESS
@@ -514,6 +518,15 @@ extern "win64" fn set_unhandled_filter(callback: usize) -> usize {
     })
 }
 
+extern "win64" fn initialize_slist(head: usize) {
+    if head & 15 != 0 || !writable(head, 16) {
+        set_last_error(998);
+        return;
+    }
+    // Initialization is exclusive to the caller. Subsequent list mutations are interlocked.
+    unsafe { std::ptr::write(head as *mut [u64; 2], [0, 0]) };
+}
+
 extern "win64" fn sleep(milliseconds: u32) {
     match milliseconds {
         0 => std::thread::yield_now(),
@@ -550,6 +563,7 @@ pub fn address(id: u32) -> usize {
         156 => difftime64 as extern "win64" fn(i64, i64) -> f64 as usize,
         159 => get_stack_limits as extern "win64" fn(usize, usize) as usize,
         160 => set_unhandled_filter as extern "win64" fn(usize) -> usize as usize,
+        198 => initialize_slist as extern "win64" fn(usize) as usize,
         _ => 0,
     }
 }

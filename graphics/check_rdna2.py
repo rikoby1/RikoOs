@@ -1,10 +1,12 @@
 """Run the scalar lowering probes using the Vulkan renderer."""
+import argparse
 import json
 from pathlib import Path
 import shutil
 import struct
 import subprocess
 import tempfile
+from zipfile import ZipFile
 
 from .check import BUILD, build, environment
 from .fixture_shader import make_container
@@ -12,7 +14,11 @@ from .rdna2_scalar import probe_fragment
 from .shader_container import extract_native_stages
 
 
-def compile_probe(folder, addend, texture_element=1, *, reverse_branch=False, wrong_signedness=False):
+BITWISE_WORDS = (0x8a008000, 0x8b00c100, 0x8c00c100, 0x8d008000, 0x8e00c100)
+
+
+def compile_probe(folder, addend, texture_element=1, *, reverse_branch=False, wrong_signedness=False,
+                  invert_last_bitwise=False):
     # The host supplies s2=2. Signed extraction of bit 31 produces -1.
     # Both extractions contribute to the value sampled by the fragment shader.
     words = (
@@ -33,6 +39,7 @@ def compile_probe(folder, addend, texture_element=1, *, reverse_branch=False, wr
         0x838882c1, 0x85090980, 0xbf068208, 0x85098009,
         0x8408c182, 0x85098009, 0xbf068208, 0x85098009,
         0x84888282, 0x85090980, 0xbf068208, 0x85098009, 0x87000900,
+        *BITWISE_WORDS[:-1], 0x8e008000 if invert_last_bitwise else BITWISE_WORDS[-1],
         0x7e020200, 0x34000281, 0x36000083, 0xbf810000,
     )
     isa = struct.pack(f"<{len(words)}I", *words)
@@ -46,10 +53,44 @@ def compile_probe(folder, addend, texture_element=1, *, reverse_branch=False, wr
     shutil.copyfile(BUILD / "scene.vert.spv", folder / "scene.vert.spv")
 
 
+def verify_amd_decoder(decoder, archive, folder):
+    with ZipFile(archive) as specs:
+        entry = specs.getinfo("amdgpu_isa_rdna2.xml")
+        if not 0 < entry.file_size <= 16 << 20:
+            raise ValueError("Invalid AMD RDNA2 XML size")
+        xml = specs.extract(entry, folder)
+    shader = folder / "decode.bin"
+    words = (0x80000201, 0x830881c1, *BITWISE_WORDS, 0xbf810000)
+    shader.write_bytes(struct.pack(f"<{len(words)}I", *words))
+    result = subprocess.run([decoder, xml, shader], capture_output=True, text=True, timeout=30, check=True)
+    actual = result.stdout.splitlines()
+    scalar = ("S_ADD_U32", "S_MIN_I32", "S_ANDN2_B32", "S_ORN2_B32", "S_NAND_B32", "S_NOR_B32", "S_XNOR_B32")
+    if actual != [*(f"{name}\tENC_SOP2" for name in scalar), "S_ENDPGM\tENC_SOPP"]:
+        raise RuntimeError(f"AMD RDNA2 decoder disagrees with the known instruction stream: {actual}")
+    shader.write_bytes(b"\x00")
+    malformed = subprocess.run([decoder, xml, shader], capture_output=True, text=True, timeout=30)
+    if malformed.returncode != 1 or malformed.stdout:
+        raise RuntimeError("AMD RDNA2 wrapper accepted an incomplete instruction word")
+    return len(actual)
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--amd-isa-source", type=Path)
+    parser.add_argument("--amd-isa-archive", type=Path)
+    args = parser.parse_args()
+    if bool(args.amd_isa_source) != bool(args.amd_isa_archive):
+        parser.error("Specify both the local AMD decoder source and the official ISA ZIP")
     binary = build()
     with tempfile.TemporaryDirectory() as directory:
         folder = Path(directory)
+        amd_decoded = None
+        if args.amd_isa_source:
+            source = args.amd_isa_source.resolve(strict=True)
+            isa_build = BUILD.with_name(BUILD.name + "-amd-isa")
+            isa_renderer = build(directory=isa_build, configure=(f"-DRIKO_AMD_ISA_SOURCE={source}",))
+            decoder = isa_renderer.with_name("riko_rdna2_decode" + isa_renderer.suffix)
+            amd_decoded = verify_amd_decoder(decoder, args.amd_isa_archive, folder)
         compile_probe(folder, 1)
         correct = subprocess.run([binary, folder, "on"], text=True, capture_output=True, timeout=120)
         fields = [line.split("\t") for line in correct.stdout.splitlines() if line.startswith("raster\t")]
@@ -70,6 +111,7 @@ def main():
         changed_descriptor = verify_difference(1, 0)
         changed_branch = verify_difference(1, 1, reverse_branch=True)
         changed_signedness = verify_difference(1, 1, wrong_signedness=True)
+        changed_bitwise = verify_difference(1, 1, invert_last_bitwise=True)
         if changed_descriptor["different_pixels"] != 3456:
             raise RuntimeError(f"Wrong descriptor affected unexpected pixels: {changed_descriptor}")
         print(json.dumps({
@@ -78,10 +120,12 @@ def main():
             "devices": [{"name": row[2], "checked_pixels": 12288, "different_pixels": int(row[5])}
                         for row in fields],
             "validation_errors": 0,
+            "amd_decoded_instructions": amd_decoded,
             "changed_input": changed_input,
             "changed_descriptor": changed_descriptor,
             "changed_branch": changed_branch,
             "changed_signedness": changed_signedness,
+            "changed_bitwise": changed_bitwise,
         }, ensure_ascii=True))
 
 

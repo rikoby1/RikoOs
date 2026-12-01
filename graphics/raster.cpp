@@ -1,4 +1,4 @@
-#include <vulkan/vulkan.h>
+#include "boot_window.hpp"
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -15,6 +15,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 #include <unordered_map>
 
@@ -80,7 +81,8 @@ struct Gpu {
     Cleanup cleanup;
 
     explicit Gpu(VkPhysicalDevice physical, VkQueueFlags requiredQueue = VK_QUEUE_GRAPHICS_BIT,
-                 bool mesh = false, bool library = false, VkDeviceSize testCap = 0)
+                 bool mesh = false, bool library = false, VkDeviceSize testCap = 0,
+                 VkSurfaceKHR surface = VK_NULL_HANDLE, bool dxilDescriptors = false)
         : physical(physical) {
         vkGetPhysicalDeviceProperties(physical, &props);
         vkGetPhysicalDeviceMemoryProperties(physical, &memory);
@@ -106,8 +108,12 @@ struct Gpu {
         std::vector<VkQueueFamilyProperties> families(count);
         vkGetPhysicalDeviceQueueFamilyProperties(physical, &count, families.data());
         uint32_t family = 0;
-        for (; family < count; ++family)
-            if ((families[family].queueFlags & requiredQueue) == requiredQueue) break;
+        for (; family < count; ++family) {
+            if ((families[family].queueFlags & requiredQueue) != requiredQueue) continue;
+            VkBool32 present = VK_TRUE;
+            if (surface) VK_TRY(vkGetPhysicalDeviceSurfaceSupportKHR(physical, family, surface, &present));
+            if (present) break;
+        }
         if (family == count) throw std::runtime_error("No queue supports the verification workload");
 
         float priority = 1;
@@ -119,6 +125,11 @@ struct Gpu {
         di.queueCreateInfoCount = 1;
         di.pQueueCreateInfos = &qi;
         const char* meshExtension = VK_EXT_MESH_SHADER_EXTENSION_NAME;
+        const char* swapchainExtension = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+        if (surface) {
+            di.enabledExtensionCount = 1;
+            di.ppEnabledExtensionNames = &swapchainExtension;
+        }
         VkPhysicalDeviceMeshShaderFeaturesEXT meshFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
         if (mesh) {
             if (std::none_of(extensions.begin(), extensions.end(), [&](const auto& item) {
@@ -148,6 +159,21 @@ struct Gpu {
                 di.enabledExtensionCount = 2;
                 di.ppEnabledExtensionNames = libraryExtensions;
             }
+        }
+        VkPhysicalDeviceVulkan12Features dxilFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+        VkPhysicalDeviceFeatures coreFeatures{};
+        if (dxilDescriptors) {
+            if (props.apiVersion < VK_API_VERSION_1_3)
+                throw std::runtime_error("DXIL descriptor mode requires Vulkan 1.3 for SPIR-V 1.6");
+            VkPhysicalDeviceVulkan12Features available12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+            VkPhysicalDeviceFeatures2 available{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &available12};
+            vkGetPhysicalDeviceFeatures2(physical, &available);
+            if (!available12.vulkanMemoryModel || !available.features.shaderSampledImageArrayDynamicIndexing)
+                throw std::runtime_error("DXIL descriptor mode requires Vulkan memory model and sampled image array indexing");
+            dxilFeatures.vulkanMemoryModel = VK_TRUE;
+            coreFeatures.shaderSampledImageArrayDynamicIndexing = VK_TRUE;
+            di.pNext = &dxilFeatures;
+            di.pEnabledFeatures = &coreFeatures;
         }
         VK_TRY(vkCreateDevice(physical, &di, nullptr, &device));
         cleanup.calls.emplace_back([this]{ vkDestroyDevice(device, nullptr); });
@@ -180,7 +206,7 @@ struct Gpu {
     }
 
     void submit(const std::function<void(VkCommandBuffer)>& record,
-                const std::function<void()>& beforeWait = {}) {
+                const std::function<void()>& beforeWait = {}, VkSemaphore signal = VK_NULL_HANDLE) {
         if (submissionPending) throw std::logic_error("The Vulkan queue is already in use");
         VK_TRY(vkResetCommandBuffer(cmd, 0));
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -191,6 +217,8 @@ struct Gpu {
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         si.commandBufferCount = 1;
         si.pCommandBuffers = &cmd;
+        si.signalSemaphoreCount = signal ? 1 : 0;
+        si.pSignalSemaphores = signal ? &signal : nullptr;
         VK_TRY(vkResetFences(device, 1, &fence));
         VK_TRY(vkQueueSubmit(queue, 1, &si, fence));
         submissionPending = true;
@@ -516,7 +544,8 @@ struct Image {
     }
 };
 
-static void uploadTexture(Gpu& gpu, const Image& texture, const std::vector<uint8_t>& texels) {
+static void uploadTexture(Gpu& gpu, const Image& texture, const std::vector<uint8_t>& texels,
+                          bool transferSource = false) {
     Buffer staging(gpu,texels.size(),VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
     std::memcpy(staging.mapping, texels.data(), texels.size());
     staging.sync(true);
@@ -535,10 +564,11 @@ static void uploadTexture(Gpu& gpu, const Image& texture, const std::vector<uint
         copy.imageExtent = texture.extent;
         vkCmdCopyBufferToImage(cmd,staging.buffer,texture.image,layout.newLayout,1,&copy);
         layout.oldLayout = layout.newLayout;
-        layout.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        layout.newLayout = transferSource ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         layout.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        layout.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,0,
+        layout.dstAccessMask = transferSource ? VK_ACCESS_TRANSFER_READ_BIT : VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             transferSource ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,0,
                              0,nullptr,0,nullptr,1,&layout);
     });
 }
@@ -837,14 +867,265 @@ static std::vector<VkDrawIndirectCommand> readIndirectDraws(const std::filesyste
     return commands;
 }
 
-static size_t raster(Gpu& gpu, const std::filesystem::path& shaders, bool mesh = false,
-                     bool vertexParams = false, bool indirect = false, bool computeIndirect = false) {
-    constexpr uint32_t w = 128, h = 96;
+struct IndexStream {
+    size_t width;
+    std::vector<uint8_t> bytes;
+
+    size_t size() const { return bytes.size() / width; }
+    uint32_t at(size_t index) const {
+        const auto* word = bytes.data() + index * width;
+        uint32_t value = uint32_t(word[0]) | uint32_t(word[1]) << 8;
+        if (width == 4) value |= uint32_t(word[2]) << 16 | uint32_t(word[3]) << 24;
+        return value;
+    }
+};
+
+static IndexStream readTriangleIndices(const std::filesystem::path& path) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file) throw std::runtime_error("Missing index buffer");
+    const auto width = file.get();
+    if (width != 2 && width != 4) throw std::runtime_error("Unsupported index element width");
+    IndexStream indices{static_cast<size_t>(width), {}};
+    std::array<uint8_t, 4> bytes{};
+    while (file.read(reinterpret_cast<char*>(bytes.data()), width)) {
+        if (indices.size() == 64) throw std::runtime_error("Index buffer exceeds fixture limit");
+        indices.bytes.insert(indices.bytes.end(), bytes.begin(), bytes.begin() + width);
+    }
+    if (file.bad() || !file.eof() || file.gcount() || indices.bytes.empty())
+        throw std::runtime_error("Incomplete index buffer");
+    return indices;
+}
+
+static std::vector<VkDrawIndexedIndirectCommand> readIndexedDraws(
+        const std::filesystem::path& path, const IndexStream& indices) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file) throw std::runtime_error("Missing indexed indirect packet");
+    std::vector<VkDrawIndexedIndirectCommand> commands;
+    static_assert(sizeof(VkDrawIndexedIndirectCommand) == 20);
+    std::array<uint8_t, 20> bytes{};
+    while (file.read(reinterpret_cast<char*>(bytes.data()), bytes.size())) {
+        if (commands.size() == 2) throw std::runtime_error("At most two indexed indirect packets are supported");
+        const auto word = [&](size_t at) {
+            return uint32_t(bytes[at]) | uint32_t(bytes[at+1]) << 8 |
+                   uint32_t(bytes[at+2]) << 16 | uint32_t(bytes[at+3]) << 24;
+        };
+        const auto rawBase = word(12);
+        const auto baseVertex = int32_t(int64_t(rawBase) - ((rawBase & 0x80000000u) ? (int64_t{1} << 32) : 0));
+        const VkDrawIndexedIndirectCommand command{word(0), word(4), word(8), baseVertex, word(16)};
+        if ((command.indexCount != 0 && command.indexCount != 3) || command.instanceCount != 1 ||
+            command.firstInstance != 0 || command.firstIndex > indices.size() ||
+            command.indexCount > indices.size() - command.firstIndex)
+            throw std::runtime_error("Indexed indirect draw exceeds the bound index range");
+        for (uint32_t i = 0; i < command.indexCount; ++i) {
+            const auto vertex = int64_t(indices.at(command.firstIndex + i)) + command.vertexOffset;
+            if (vertex < 0 || vertex >= 3)
+                throw std::runtime_error("Indexed indirect draw exceeds the reference vertices");
+        }
+        commands.push_back(command);
+    }
+    if (file.bad() || !file.eof() || file.gcount() || commands.empty())
+        throw std::runtime_error("Incomplete indexed indirect packet stream");
+    return commands;
+}
+
+constexpr uint32_t referenceWidth = 128, referenceHeight = 96;
+constexpr VkExtent2D bootWindowSize{384, 288};
+
+class BootSwapchain {
+    Gpu& gpu;
+    VkExtent2D extent{};
+    VkSwapchainKHR chain{};
+    VkFence acquired{};
+    std::vector<VkImage> images;
+    std::vector<VkSemaphore> ready;
+    Cleanup cleanup;
+
+public:
+    BootSwapchain(Gpu& gpu, VkSurfaceKHR surface) : gpu(gpu) {
+        const auto device = gpu.device;
+        VkSurfaceCapabilitiesKHR caps{};
+        VK_TRY(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu.physical, surface, &caps));
+        if (!(caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
+            !(caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR))
+            throw std::runtime_error("Vulkan surface requires transfer destination and opaque alpha support");
+        extent = caps.currentExtent;
+        if (extent.width == UINT32_MAX)
+            extent = {std::clamp(bootWindowSize.width, caps.minImageExtent.width, caps.maxImageExtent.width),
+                      std::clamp(bootWindowSize.height, caps.minImageExtent.height, caps.maxImageExtent.height)};
+        if (!extent.width || !extent.height || extent.width > INT32_MAX || extent.height > INT32_MAX)
+            throw std::runtime_error("Vulkan surface has no usable extent");
+        uint32_t count{};
+        VK_TRY(vkGetPhysicalDeviceSurfaceFormatsKHR(gpu.physical, surface, &count, nullptr));
+        std::vector<VkSurfaceFormatKHR> formats(count);
+        VK_TRY(vkGetPhysicalDeviceSurfaceFormatsKHR(gpu.physical, surface, &count, formats.data()));
+        const auto format = std::find_if(formats.begin(), formats.end(), [&](const auto& item) {
+            if (item.colorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR ||
+                (item.format != VK_FORMAT_R8G8B8A8_UNORM && item.format != VK_FORMAT_B8G8R8A8_UNORM))
+                return false;
+            VkFormatProperties props{};
+            vkGetPhysicalDeviceFormatProperties(gpu.physical, item.format, &props);
+            return (props.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) != 0;
+        });
+        VkFormatProperties source{};
+        vkGetPhysicalDeviceFormatProperties(gpu.physical, VK_FORMAT_R8G8B8A8_UNORM, &source);
+        if (format == formats.end() || !(source.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT))
+            throw std::runtime_error("Vulkan surface has no compatible UNORM blit format");
+
+        VkSwapchainCreateInfoKHR info{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
+        info.surface = surface;
+        info.minImageCount = std::max(2u, caps.minImageCount);
+        if (caps.maxImageCount) info.minImageCount = std::min(info.minImageCount, caps.maxImageCount);
+        info.imageFormat = format->format;
+        info.imageColorSpace = format->colorSpace;
+        info.imageExtent = extent;
+        info.imageArrayLayers = 1;
+        info.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        info.preTransform = caps.currentTransform;
+        info.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+        info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+        info.clipped = VK_TRUE;
+        VK_TRY(vkCreateSwapchainKHR(device, &info, nullptr, &chain));
+        cleanup.calls.emplace_back([=]{ vkDestroySwapchainKHR(device, chain, nullptr); });
+        VK_TRY(vkGetSwapchainImagesKHR(device, chain, &count, nullptr));
+        images.resize(count);
+        ready.resize(count);
+        VK_TRY(vkGetSwapchainImagesKHR(device, chain, &count, images.data()));
+        VkSemaphoreCreateInfo semaphore{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        for (auto& handle : ready) {
+            VK_TRY(vkCreateSemaphore(device, &semaphore, nullptr, &handle));
+            cleanup.calls.emplace_back([device, handle]{ vkDestroySemaphore(device, handle, nullptr); });
+        }
+        VkFenceCreateInfo fence{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        VK_TRY(vkCreateFence(device, &fence, nullptr, &acquired));
+        cleanup.calls.emplace_back([=]{ vkDestroyFence(device, acquired, nullptr); });
+    }
+
+    ~BootSwapchain() { vkQueueWaitIdle(gpu.queue); }
+
+    void present(const Image& source) {
+        uint32_t index{};
+        constexpr uint64_t timeout = 5'000'000'000;
+        VK_TRY(vkResetFences(gpu.device, 1, &acquired));
+        auto result = vkAcquireNextImageKHR(gpu.device, chain, timeout, VK_NULL_HANDLE, acquired, &index);
+        if (result != VK_SUBOPTIMAL_KHR) check(result, "vkAcquireNextImageKHR");
+        // Once acquired, keep the fence alive until its signal has been consumed.
+        VK_TRY(vkWaitForFences(gpu.device, 1, &acquired, VK_TRUE, UINT64_MAX));
+        gpu.submit([&](VkCommandBuffer cmd) {
+            VkImageMemoryBarrier layout{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            layout.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; // A full blit overwrites each acquired image.
+            layout.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            layout.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            layout.srcQueueFamilyIndex = layout.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            layout.image = images.at(index);
+            layout.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 0, 0, nullptr, 0, nullptr, 1, &layout);
+            VkImageBlit region{};
+            region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            region.srcOffsets[1] = {int32_t(source.extent.width), int32_t(source.extent.height), 1};
+            region.dstOffsets[1] = {int32_t(extent.width), int32_t(extent.height), 1};
+            vkCmdBlitImage(cmd, source.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           layout.image, layout.newLayout, 1, &region, VK_FILTER_NEAREST);
+            layout.oldLayout = layout.newLayout;
+            layout.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+            layout.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            layout.dstAccessMask = 0;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                 0, 0, nullptr, 0, nullptr, 1, &layout);
+        }, {}, ready.at(index));
+        VkPresentInfoKHR info{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+        info.waitSemaphoreCount = info.swapchainCount = 1;
+        info.pWaitSemaphores = &ready[index];
+        info.pSwapchains = &chain;
+        info.pImageIndices = &index;
+        result = vkQueuePresentKHR(gpu.queue, &info);
+        if (result != VK_SUBOPTIMAL_KHR) check(result, "vkQueuePresentKHR");
+    }
+};
+
+static void presentApplicationImage(Gpu& gpu, BootSwapchain& swapchain, const std::filesystem::path& path) {
+    std::ifstream file(path, std::ios::binary);
+    uint32_t width{}, height{};
+    if (!file.read(reinterpret_cast<char*>(&width), sizeof(width)) ||
+        !file.read(reinterpret_cast<char*>(&height), sizeof(height)) ||
+        !width || !height || width > 2048 || height > 2048)
+        throw std::runtime_error("Invalid application RGBA extent");
+    std::vector<uint8_t> pixels(size_t(width) * height * 4);
+    if (!file.read(reinterpret_cast<char*>(pixels.data()), pixels.size()) ||
+        file.peek() != std::ifstream::traits_type::eof() || file.bad())
+        throw std::runtime_error("Invalid application RGBA payload");
+    Image source(gpu, {width, height, 1}, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                         VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    uploadTexture(gpu, source, pixels, true);
+    Buffer readback(gpu, pixels.size(), VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+    gpu.submit([&](VkCommandBuffer cmd) {
+        VkBufferImageCopy region{};
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.imageExtent = source.extent;
+        vkCmdCopyImageToBuffer(cmd, source.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               readback.buffer, 1, &region);
+    });
+    readback.sync(false);
+    if (std::memcmp(readback.mapping, pixels.data(), pixels.size()))
+        throw std::runtime_error("Application RGBA upload did not round-trip");
+    swapchain.present(source);
+    std::cout << "application_image\t" << width << '\t' << height << '\t' << pixels.size() << '\n';
+}
+
+static std::vector<uint8_t> readVideoFrame(const std::filesystem::path& path,
+                                          uint32_t width = referenceWidth, uint32_t height = referenceHeight) {
+    std::ifstream file(path, std::ios::binary);
+    std::vector<uint8_t> bytes(width * height * 4);
+    if (!file.read(reinterpret_cast<char*>(bytes.data()), bytes.size()) ||
+        file.peek() != std::ifstream::traits_type::eof() || file.bad())
+        throw std::runtime_error("Video frame must contain exactly one plane of the selected extent");
+    return bytes;
+}
+
+static size_t raster(Gpu& gpu, const std::filesystem::path& shaders, const std::string& mode,
+                     BootSwapchain* swapchain = nullptr, const std::string& frame = "video") {
+    constexpr uint32_t w = referenceWidth, h = referenceHeight;
+    const bool mesh = mode == "mesh", vertexParams = mode == "vertex-params" || mode == "vertex-library";
+    const bool computeIndirect = mode == "indirect-compute";
+    const bool indexed = mode == "indexed-indirect" || mode == "indexed-present";
+    const bool video = mode == "video-frame" || mode == "video-present";
     VkDevice device = gpu.device;
     std::unique_ptr<Buffer> draws;
+    std::unique_ptr<Buffer> indexBuffer;
+    VkIndexType indexType = VK_INDEX_TYPE_UINT16;
     std::unique_ptr<StorageCompute> gate;
+    VkDeviceSize drawStride = sizeof(VkDrawIndirectCommand);
     bool split = false;
-    if (indirect) {
+    if (indexed) {
+        const auto indices = readTriangleIndices(shaders / "indices.bin");
+        indexType = indices.width == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
+        const auto commands = readIndexedDraws(shaders / "draw.bin", indices);
+        split = commands.size() == 2;
+        drawStride = sizeof(VkDrawIndexedIndirectCommand);
+        const auto indexBytes = indices.bytes.size();
+        const auto indexTransferBytes = (indexBytes + 3) & ~size_t{3};
+        indexBuffer = std::make_unique<Buffer>(gpu, indexTransferBytes, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0,
+                                               VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        draws = std::make_unique<Buffer>(gpu, commands.size() * drawStride,
+                                         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0,
+                                         VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        Buffer staging(gpu, indexTransferBytes + draws->size, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                       0, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        auto* mapped = static_cast<uint8_t*>(staging.mapping);
+        std::memcpy(mapped, indices.bytes.data(), indexBytes);
+        std::memset(mapped + indexBytes, 0, indexTransferBytes - indexBytes);
+        std::memcpy(mapped + indexTransferBytes, commands.data(), draws->size);
+        staging.sync(true);
+        gpu.submit([&](VkCommandBuffer cmd) {
+            const VkBufferCopy uploadIndices{0, 0, indexTransferBytes};
+            const VkBufferCopy uploadDraws{indexTransferBytes, 0, draws->size};
+            vkCmdCopyBuffer(cmd, staging.buffer, indexBuffer->buffer, 1, &uploadIndices);
+            vkCmdCopyBuffer(cmd, staging.buffer, draws->buffer, 1, &uploadDraws);
+            barrier(cmd, VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
+                    VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT);
+        });
+    } else if (mode == "indirect" || computeIndirect) {
         const auto commands = readIndirectDraws(shaders / "draw.bin");
         split = commands.size() == 2;
         const auto size = commands.size() * sizeof(VkDrawIndirectCommand);
@@ -856,15 +1137,29 @@ static size_t raster(Gpu& gpu, const std::filesystem::path& shaders, bool mesh =
         if (computeIndirect)
             gate = std::make_unique<StorageCompute>(*draws, shaders / "scene.indirect.comp.spv");
     }
+    const auto expectedFrame = video ? readVideoFrame(shaders / (frame + ".expected")) : std::vector<uint8_t>{};
     Image target(gpu,{w,h,1},VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
     TextureCache cache(gpu);
-    auto texture = cache.get(0, {2,2,1}, {0,255,0,255, 255,255,0,255, 255,255,0,255, 0,255,0,255});
-    auto negative = cache.get(1, {2,2,1}, {255,0,255,255, 255,0,255,255, 255,0,255,255, 255,0,255,255});
-    TextureSet textureSet(gpu, std::move(texture), negative, mesh);
+    auto texture = video ? cache.get(0, {w,h,1}, readVideoFrame(shaders / (frame + ".y")))
+                         : cache.get(0, {2,2,1}, indexed ? readVideoFrame(shaders / "material.0.rgba", 2, 2)
+                             : std::vector<uint8_t>{0,255,0,255, 255,255,0,255, 255,255,0,255, 0,255,0,255});
+    std::shared_ptr<const Image> alternate;
+    if (video) {
+        const auto uv = shaders / (frame + ".uv");
+        const auto length = std::filesystem::file_size(uv);
+        if (length != w * h && length != w * h * 4)
+            throw std::runtime_error("Video frame must contain exactly one 4:2:0 or 4:4:4 chroma plane");
+        const uint32_t step = length == w * h ? 2 : 1;
+        alternate = cache.get(1, {w/step,h/step,1}, readVideoFrame(uv, w/step, h/step));
+    } else {
+        alternate = cache.get(1, {2,2,1}, {255,0,255,255, 255,0,255,255, 255,0,255,255, 255,0,255,255});
+    }
+    TextureSet textureSet(gpu, std::move(texture), alternate, mesh);
     std::unique_ptr<TextureSet> secondary;
     if (split) {
-        auto material = cache.get(2, {2,2,1}, {0,0,128,255, 0,255,128,255, 0,255,128,255, 0,0,128,255});
-        secondary = std::make_unique<TextureSet>(gpu, std::move(material), std::move(negative), false);
+        auto material = cache.get(2, {2,2,1}, indexed ? readVideoFrame(shaders / "material.1.rgba", 2, 2)
+            : std::vector<uint8_t>{0,0,128,255, 0,255,128,255, 0,255,128,255, 0,0,128,255});
+        secondary = std::make_unique<TextureSet>(gpu, std::move(material), std::move(alternate), false);
     }
     Cleanup cleanup;
 
@@ -990,17 +1285,19 @@ static size_t raster(Gpu& gpu, const std::filesystem::path& shaders, bool mesh =
         begin.clearValueCount = 1;
         begin.pClearValues = &clear;
         vkCmdBeginRenderPass(cmd, &begin, VK_SUBPASS_CONTENTS_INLINE);
+        if (indexBuffer) vkCmdBindIndexBuffer(cmd, indexBuffer->buffer, 0, indexType);
         const auto recordDraw = [&](VkPipeline active, const TextureSet& sets, VkDeviceSize offset) {
             vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,active);
             vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,layout,0,
                                     static_cast<uint32_t>(sets.sets.size()),sets.sets.data(),0,nullptr);
             vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(shaderInput), shaderInput.data());
             if (drawMesh) drawMesh(cmd, 1, 1, 1);
-            else if (draws) vkCmdDrawIndirect(cmd, draws->buffer, offset, 1, sizeof(VkDrawIndirectCommand));
+            else if (indexBuffer) vkCmdDrawIndexedIndirect(cmd, draws->buffer, offset, 1, static_cast<uint32_t>(drawStride));
+            else if (draws) vkCmdDrawIndirect(cmd, draws->buffer, offset, 1, static_cast<uint32_t>(drawStride));
             else vkCmdDraw(cmd, 3, 1, 0, 0);
         };
         recordDraw(pipeline, textureSet, 0);
-        if (secondPipeline) recordDraw(secondPipeline, *secondary, sizeof(VkDrawIndirectCommand));
+        if (secondPipeline) recordDraw(secondPipeline, *secondary, drawStride);
         vkCmdEndRenderPass(cmd);
         VkBufferImageCopy region{};
         region.imageExtent = target.extent;
@@ -1011,6 +1308,12 @@ static size_t raster(Gpu& gpu, const std::filesystem::path& shaders, bool mesh =
     readback.sync(false);
     const auto* pixels = static_cast<const uint8_t*>(readback.mapping);
     size_t mismatched = 0;
+    if (video) {
+        for (size_t i = 0; i < expectedFrame.size(); i += 4)
+            mismatched += std::memcmp(expectedFrame.data() + i, pixels + i, 4) != 0;
+        if (!mismatched && swapchain) swapchain->present(target);
+        return mismatched;
+    }
     const int width = static_cast<int>(viewWidth);
     const int span = width * 3 / 4;
     for (int y = 0; y < int(h); ++y) for (int x = 0; x < int(w); ++x) {
@@ -1026,6 +1329,7 @@ static size_t raster(Gpu& gpu, const std::filesystem::path& shaders, bool mesh =
             expected = {uint8_t(x < int(w / 2) ? 255 : 0), uint8_t(y >= int(h / 2) ? 255 : 0), 255, 255};
         mismatched += std::memcmp(expected.data(), pixels+4*(w*y+x), 4) != 0;
     }
+    if (!mismatched && swapchain) swapchain->present(target);
     return mismatched;
 }
 
@@ -1208,13 +1512,20 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL debug(VkDebugUtilsMessageSeverityFlagBitsE
 static void run(const std::filesystem::path& shaders, bool validation, int selected, const std::string& mode, int sourceLane) {
     const bool pipelineLibrary = mode == "vertex-library";
     const bool wave64 = mode == "wave64", mesh = mode == "mesh";
-    const bool vertexParams = mode == "vertex-params" || pipelineLibrary;
+    const bool dxilDescriptors = mode == "dxil-descriptors";
     bool linkedPipeline = false;
     const bool dirtyUpload = mode == "dirty-upload", budgetTest = mode == "residency-budget";
     const bool textureCacheTest = mode == "texture-cache";
     const bool computeIndirect = mode == "indirect-compute";
+    std::unique_ptr<BootWindow> window;
+    const bool videoPresent = mode == "video-present";
+    const bool applicationPresent = mode == "rgba-present";
+    if (videoPresent || mode == "indexed-present" || applicationPresent) {
+        window = std::make_unique<BootWindow>(bootWindowSize.width, bootWindowSize.height);
+        if (selected < 0) selected = 0;
+    }
     VkApplicationInfo ai{VK_STRUCTURE_TYPE_APPLICATION_INFO};
-    ai.apiVersion = mesh ? VK_API_VERSION_1_2 : VK_API_VERSION_1_1;
+    ai.apiVersion = dxilDescriptors ? VK_API_VERSION_1_3 : mesh ? VK_API_VERSION_1_2 : VK_API_VERSION_1_1;
     ai.pApplicationName = "RikoGPU reference";
     VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ci.pApplicationInfo = &ai;
@@ -1224,7 +1535,7 @@ static void run(const std::filesystem::path& shaders, bool validation, int selec
                             VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
     debugInfo.pfnUserCallback = debug;
     const char* layer = "VK_LAYER_KHRONOS_validation";
-    const char* extensions[]{VK_EXT_DEBUG_UTILS_EXTENSION_NAME, VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME};
+    std::vector<const char*> extensions;
     VkValidationFeatureEnableEXT sync = VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT;
     VkValidationFeaturesEXT features{VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT};
     features.enabledValidationFeatureCount = 1;
@@ -1232,11 +1543,16 @@ static void run(const std::filesystem::path& shaders, bool validation, int selec
     features.pNext = &debugInfo;
     if (validation) {
         ci.enabledLayerCount = 1;
-        ci.enabledExtensionCount = 2;
         ci.ppEnabledLayerNames = &layer;
-        ci.ppEnabledExtensionNames = extensions;
+        extensions = {VK_EXT_DEBUG_UTILS_EXTENSION_NAME, VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME};
         ci.pNext = &features;
     }
+    if (window) {
+        extensions.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
+        extensions.push_back(BootWindow::extension());
+    }
+    ci.enabledExtensionCount = static_cast<uint32_t>(extensions.size());
+    ci.ppEnabledExtensionNames = extensions.data();
     VkInstance instance{};
     VK_TRY(vkCreateInstance(&ci,nullptr,&instance));
     Cleanup cleanup;
@@ -1250,6 +1566,11 @@ static void run(const std::filesystem::path& shaders, bool validation, int selec
         cleanup.calls.emplace_back([=]{ destroy(instance,messenger,nullptr); });
     }
     uint32_t count{};
+    VkSurfaceKHR surface{};
+    if (window) {
+        VK_TRY(window->surface(instance, &surface));
+        cleanup.calls.emplace_back([=]{ vkDestroySurfaceKHR(instance, surface, nullptr); });
+    }
     VK_TRY(vkEnumeratePhysicalDevices(instance,&count,nullptr));
     if (!count || selected >= int(count)) throw std::runtime_error("Requested GPU unavailable");
     std::vector<VkPhysicalDevice> devices(count);
@@ -1263,8 +1584,23 @@ static void run(const std::filesystem::path& shaders, bool validation, int selec
         }
         VkQueueFlags requiredQueue = wave64 ? VK_QUEUE_COMPUTE_BIT : VK_QUEUE_GRAPHICS_BIT;
         if (computeIndirect) requiredQueue |= VK_QUEUE_COMPUTE_BIT;
-        gpus[i] = std::make_unique<Gpu>(devices[i], requiredQueue, mesh, pipelineLibrary, budgetTest ? 3 * MiB : 0);
+        gpus[i] = std::make_unique<Gpu>(devices[i], requiredQueue, mesh, pipelineLibrary,
+                                       budgetTest ? 3 * MiB : 0, surface, dxilDescriptors);
         auto& gpu = *gpus[i];
+        if (window) {
+            BootSwapchain swapchain(gpu, surface);
+            const unsigned frames = videoPresent ? 2 : 1;
+            for (unsigned frame = 0; frame < frames; ++frame) {
+                window->pump();
+                if (applicationPresent)
+                    presentApplicationImage(gpu, swapchain, shaders / "application.rgba");
+                else if (raster(gpu, shaders, mode, &swapchain, "video." + std::to_string(frame)))
+                    throw std::runtime_error("Raster output differs from reference before presentation");
+                std::cout << "present\t" << i << '\t' << frame << '\t' << gpu.props.deviceName << '\n';
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            }
+            continue;
+        }
         if (textureCacheTest) {
             verifyTextureCache(gpu, i);
             continue;
@@ -1285,7 +1621,7 @@ static void run(const std::filesystem::path& shaders, bool validation, int selec
             std::cout << "pipeline\t" << i << '\t' << (gpu.hasPipelineLibrary ? "linked" : "monolithic") << '\n';
             linkedPipeline |= gpu.hasPipelineLibrary;
         }
-        auto mismatched = raster(gpu, shaders, mesh, vertexParams, mode == "indirect" || computeIndirect, computeIndirect);
+        auto mismatched = raster(gpu, shaders, mode);
         std::cout << (mesh ? "mesh\t" : "raster\t") << i << '\t' << gpu.props.deviceName << '\t' << gpu.props.vendorID
                   << '\t' << gpu.props.deviceID << '\t' << mismatched << '\t' << gpu.props.driverVersion
                   << '\t' << gpu.props.apiVersion << '\n';
@@ -1308,9 +1644,9 @@ int main(int argc, char** argv) {
         const bool wave64 = mode == "wave64";
         if (argc < 2 || argc > 6 ||
             (mode != "raster" && mode != "mesh" && mode != "vertex-params" &&
-             mode != "vertex-library" && mode != "dirty-upload" && mode != "residency-budget" && mode != "texture-cache" && mode != "indirect" && mode != "indirect-compute" && !wave64) ||
+             mode != "vertex-library" && mode != "dirty-upload" && mode != "residency-budget" && mode != "texture-cache" && mode != "indirect" && mode != "indirect-compute" && mode != "indexed-indirect" && mode != "indexed-present" && mode != "video-frame" && mode != "video-present" && mode != "rgba-present" && mode != "dxil-descriptors" && !wave64) ||
             (argc == 6 && !wave64))
-            throw std::runtime_error("rikogpu SHADER_DIR [on|off] [GPU_INDEX] [raster|mesh|vertex-params|vertex-library|dirty-upload|residency-budget|texture-cache|indirect|indirect-compute|wave64 [SOURCE_LANE]]");
+            throw std::runtime_error("rikogpu DATA_DIR [on|off] [GPU_INDEX] [mode including rgba-present] [SOURCE_LANE]");
         const bool validation = argc < 3 || std::string(argv[2]) == "on";
         const int selected = argc < 4 ? -1 : std::stoi(argv[3]);
         const int sourceLane = argc < 6 ? -1 : std::stoi(argv[5]);

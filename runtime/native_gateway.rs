@@ -2,6 +2,7 @@
 #![cfg(target_arch = "x86_64")]
 
 mod native_crt;
+mod native_d3d12;
 mod native_convert;
 mod native_ctype;
 mod native_files;
@@ -12,6 +13,8 @@ mod native_process;
 mod native_static_tls;
 mod native_strings;
 mod native_storage;
+mod native_storage_app;
+mod native_vulkan;
 mod native_sync;
 mod native_thread;
 mod native_unwind;
@@ -216,14 +219,31 @@ pub extern "C" fn riko_win32_export(id: u32) -> usize {
         7..=11 => native_files::address(id),
         24..=25 | 28 => native_vmem::address(id),
         26..=27 => native_xmem::address(id),
-        30..=36 | 84..=86 | 157..=158 => native_crt::address(id),
-        37 | 119 | 172..=173 => native_unwind::address(id),
+        30..=36 | 84..=86 | 157..=158 | 224 => native_crt::address(id),
+        37 | 119 | 172..=173 | 226 => native_unwind::address(id),
         38..=40 => native_modules::address(id),
         41..=54 | 128..=151 | 183..=186 => native_math::address(id),
         57..=63 | 171 => native_process::address(id),
         64..=72 => native_ctype::address(id),
         161..=170 | 178..=182 | 187 => native_strings::address(id),
         188..=196 => native_convert::address(id),
+        197 => native_files::address(id),
+        198 => native_win32::address(id),
+        199..=201 => native_strings::address(id),
+        202 => native_convert::address(id),
+        203..=212 => native_strings::address(id),
+        213..=219 => native_modules::address(id),
+        222 | 225 => native_modules::address(id),
+        231 => native_host::application_call as *const () as usize,
+        232..=239 => native_vulkan::address(id),
+        240 => native_d3d12::create_device as *const () as usize,
+        280 => native_storage_app::factory as *const () as usize,
+        297 => native_storage_app::create_codec as *const () as usize,
+        300 => native_d3d12::dxgi_factory as *const () as usize,
+        309 => native_d3d12::create_window as *const () as usize,
+        310 => native_d3d12::destroy_window as *const () as usize,
+        325..=328 => native_d3d12::event_export(id),
+        330..=332 => native_d3d12::scarlett_export(id),
         73..=83 | 111..=118 => native_sync::address(id),
         _ => native_thread::address(id),
     }
@@ -262,7 +282,7 @@ impl ModuleInitializer {
         native_win32::with_writable(begin, end, || {
             let callbacks =
                 || unsafe { notify_tls(self.base, self.callbacks, self.count, reason, reserved) };
-            if reason == PROCESS_ATTACH {
+            if reason == PROCESS_ATTACH || reason == 2 {
                 callbacks();
             }
             let result = if self.entry == 0 {
@@ -272,7 +292,7 @@ impl ModuleInitializer {
                     unsafe { std::mem::transmute(self.base + self.entry) };
                 dll_main(self.base, reason, reserved) != 0
             };
-            if reason == 0 {
+            if reason == 0 || reason == 3 {
                 callbacks();
             }
             result
@@ -340,6 +360,53 @@ pub unsafe extern "C" fn riko_start_chain_fixture(
     libraries: *const ModuleInitializer,
     library_count: usize,
 ) -> u32 {
+    unsafe { start_chain(base, entry, callbacks, count, files, writable_rva, writable_size, libraries, library_count, false) }
+}
+
+/// # Safety
+/// The same fixture rules as riko_start_chain_fixture apply. The dispatcher
+/// must own the allowlist of sealed dynamic mappings for this invocation.
+#[no_mangle]
+pub unsafe extern "C" fn riko_start_dynamic_chain_fixture(
+    base: usize,
+    entry: usize,
+    callbacks: *const usize,
+    count: usize,
+    files: Option<native_host::HostCall>,
+    writable_rva: usize,
+    writable_size: usize,
+    libraries: *const ModuleInitializer,
+    library_count: usize,
+) -> u32 {
+    unsafe { start_chain(base, entry, callbacks, count, files, writable_rva, writable_size, libraries, library_count, true) }
+}
+
+/// # Safety
+/// Only for a live, sealed dynamic mapping whose code targets were verified.
+/// Call synchronously from the owning fixture's host dispatcher.
+#[no_mangle]
+pub unsafe extern "C" fn riko_notify_module_fixture(module: *const ModuleInitializer, reason: u32, terminating: u32) -> u32 {
+    let Some(module) = (unsafe { module.as_ref() }) else { return 0 };
+    if module.writable().is_none() || reason > 3 || terminating > 1 || (reason != 0 && terminating != 0) {
+        return 0;
+    }
+    let marker = 0u8;
+    let reserved = if terminating != 0 { std::ptr::from_ref(&marker) as usize } else { 0 };
+    u32::from(unsafe { module.notify(reason, reserved) } || reason != PROCESS_ATTACH)
+}
+
+unsafe fn start_chain(
+    base: usize,
+    entry: usize,
+    callbacks: *const usize,
+    count: usize,
+    files: Option<native_host::HostCall>,
+    writable_rva: usize,
+    writable_size: usize,
+    libraries: *const ModuleInitializer,
+    library_count: usize,
+    dynamic: bool,
+) -> u32 {
     if libraries.is_null() || library_count > 64 {
         return 0x8007_0057;
     }
@@ -382,10 +449,19 @@ pub unsafe extern "C" fn riko_start_chain_fixture(
                                 }
                             }
                             unsafe { notify_tls(base, callbacks, count, PROCESS_ATTACH, 0) };
-                            let start: extern "win64" fn() -> u32 =
-                                unsafe { std::mem::transmute(base + entry) };
-                            let result = start();
-                            native_crt::run_normal_exit();
+                            let result = if !dynamic || native_host::invoke(220, &[], 0) == 1 {
+                                let start: extern "win64" fn() -> u32 =
+                                    unsafe { std::mem::transmute(base + entry) };
+                                let result = start();
+                                native_crt::run_normal_exit();
+                                if dynamic && native_host::invoke(221, &[], 0) != 1 {
+                                    0x8007_045a
+                                } else {
+                                    result
+                                }
+                            } else {
+                                0x8007_045a
+                            };
                             for module in modules.iter().rev() {
                                 unsafe { module.notify(0, reserved) };
                             }
@@ -450,6 +526,15 @@ pub extern "C" fn riko_fixture_factory_export() -> usize {
     native_storage::fixture_factory_export()
 }
 
+extern "win64" fn fixture_graphics(op: u32, a: u32, b: u32, c: u32) -> u32 {
+    native_host::invoke(223, &[op.into(), a.into(), b.into(), c.into()], 0x8000_4001) as u32
+}
+
+#[no_mangle]
+pub extern "C" fn riko_fixture_graphics_export() -> usize {
+    fixture_graphics as *const () as usize
+}
+
 /// # Safety
 /// Only for the sealed storage PE fixture. path_rva must point to exactly the
 /// fixture's 15 UTF-16 code units, and iid_rva to a 112-byte readable IID span.
@@ -464,6 +549,47 @@ pub unsafe extern "C" fn riko_start_storage_fixture(
     writable_rva: usize,
     writable_size: usize,
 ) -> u32 {
+    unsafe { start_storage_chain(base, entry, dispatch, host_calls, path_rva, iid_rva, writable_rva, writable_size, None) }
+}
+
+/// # Safety
+/// The same sealed storage inputs as riko_start_storage_fixture apply. The
+/// dispatcher owns the allowlist of sealed dynamic mappings. callbacks must
+/// hold count verified executable RVAs for the duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn riko_start_dynamic_storage_fixture(
+    base: usize,
+    entry: usize,
+    dispatch: HostDispatch,
+    host_calls: Option<native_host::HostCall>,
+    path_rva: usize,
+    iid_rva: usize,
+    writable_rva: usize,
+    writable_size: usize,
+    callbacks: *const usize,
+    count: usize,
+    crt: *const CrtImage,
+) -> u32 {
+    let Some(ranges) = (unsafe { crt.as_ref() }).and_then(|image| image.ranges(base)) else {
+        return 0x8007_0057;
+    };
+    native_crt::with_images(vec![ranges], || unsafe {
+        start_storage_chain(base, entry, dispatch, host_calls, path_rva, iid_rva, writable_rva, writable_size,
+                            Some((callbacks, count)))
+    })
+}
+
+unsafe fn start_storage_chain(
+    base: usize,
+    entry: usize,
+    dispatch: HostDispatch,
+    host_calls: Option<native_host::HostCall>,
+    path_rva: usize,
+    iid_rva: usize,
+    writable_rva: usize,
+    writable_size: usize,
+    dynamic_tls: Option<(*const usize, usize)>,
+) -> u32 {
     let (Some(path), Some(iid)) = (base.checked_add(path_rva), base.checked_add(iid_rva)) else {
         return 0x8007_0057;
     };
@@ -472,15 +598,10 @@ pub unsafe extern "C" fn riko_start_storage_fixture(
     };
     native_storage::with_mapped_factory(dispatch, path, iid, iid_end, || unsafe {
         let no_callbacks = [];
-        riko_start_mapped_fixture(
-            base,
-            entry,
-            no_callbacks.as_ptr(),
-            0,
-            host_calls,
-            writable_rva,
-            writable_size,
-        )
+        let no_libraries = [];
+        let (callbacks, count) = dynamic_tls.unwrap_or((no_callbacks.as_ptr(), 0));
+        start_chain(base, entry, callbacks, count, host_calls,
+                    writable_rva, writable_size, no_libraries.as_ptr(), 0, dynamic_tls.is_some())
     })
 }
 
@@ -636,7 +757,9 @@ pub unsafe extern "C" fn riko_start_crt_chain_fixture(
     if unwind.is_empty() {
         start()
     } else {
-        unsafe { native_unwind::with_tables(&unwind, start) }
+        let ceiling: usize;
+        unsafe { std::arch::asm!("mov {}, rsp", out(reg) ceiling, options(nomem, nostack, preserves_flags)) };
+        unsafe { native_unwind::with_tables(&unwind, || native_unwind::with_stack_boundary(ceiling, start)) }
     }
 }
 
@@ -673,6 +796,29 @@ pub unsafe extern "C" fn riko_start_crt_fixture(
             &image,
         )
     }
+}
+
+/// # Safety
+/// The same mapping requirements as riko_start_crt_fixture apply. The optional
+/// host hook owns stream lifetimes and must remain callable until return.
+#[no_mangle]
+pub unsafe extern "C" fn riko_start_crt_stream_fixture(
+    base: usize,
+    entry: usize,
+    code_rva: usize,
+    code_size: usize,
+    table_rva: usize,
+    table_size: usize,
+    writable_rva: usize,
+    writable_size: usize,
+    cleanup: Option<native_crt::StreamCleanup>,
+) -> u32 {
+    let Some(cleanup) = cleanup else {
+        return 0x8007_0057;
+    };
+    native_crt::with_stream_cleanup(cleanup, || unsafe {
+        riko_start_crt_fixture(base, entry, code_rva, code_size, table_rva, table_size, writable_rva, writable_size)
+    })
 }
 
 /// # Safety
@@ -725,6 +871,13 @@ pub unsafe extern "C" fn riko_start_unwind_fixture(
 #[no_mangle]
 pub unsafe extern "C" fn riko_copy_unwind_stack_fixture(rsp: usize, out: *mut u8, len: usize) -> u32 {
     unsafe { native_unwind::copy_stack(rsp, out, len) }
+}
+
+/// # Safety
+/// The destination must be a disjoint host-owned buffer of capacity bytes.
+#[no_mangle]
+pub unsafe extern "C" fn riko_snapshot_live_unwind_stack(rsp: usize, out: *mut u8, capacity: usize) -> usize {
+    unsafe { native_unwind::snapshot_live_stack(rsp, out, capacity) }
 }
 
 /// # Safety

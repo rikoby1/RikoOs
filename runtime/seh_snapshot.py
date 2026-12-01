@@ -8,8 +8,11 @@ from .amd64_unwind import (Caller, EXCEPTION_HANDLER, TERMINATION_HANDLER,
 ACCESS_VIOLATION = 0xc0000005
 NONCONTINUABLE = 1
 UNWINDING = 2
+EXIT_UNWIND = 4
+TARGET_UNWIND = 0x20
 STATUS_ILLEGAL_INSTRUCTION = 0xc000001d
 MAX_ADDRESS = (1 << 64) - 1
+CONTEXT_POINTER_BYTES = 32 * 8
 FPE_STATUS = {
     1: 0xc0000094, 2: 0xc0000095, 3: 0xc000008e, 4: 0xc0000091,
     5: 0xc0000093, 6: 0xc000008f, 7: 0xc0000090,
@@ -48,10 +51,13 @@ def pack_amd64_context(snapshot, *, eflags, cs, ss):
     return bytes(raw)
 
 
-def virtual_unwind_snapshot(raw, site, *, handler_type, stack_base, stack):
+def virtual_unwind_snapshot(raw, site, *, handler_type, stack_base, stack, context_pointers=None):
     """Unwind an owned Win64 CONTEXT and stack snapshot. Return new bytes and handler output."""
     if len(raw) != 1232 or handler_type not in (0, EXCEPTION_HANDLER, TERMINATION_HANDLER):
         raise ValueError("Unsupported AMD64 virtual unwind request")
+    if context_pointers is not None and (type(context_pointers) is not bytearray
+                                         or len(context_pointers) != CONTEXT_POINTER_BYTES):
+        raise ValueError("Invalid nonvolatile context pointer table")
     flags, = struct.unpack_from("<I", raw, 48)
     if flags & 0x100003 != 0x100003:
         raise ValueError("Virtual unwind needs AMD64 control and integer state")
@@ -62,7 +68,7 @@ def virtual_unwind_snapshot(raw, site, *, handler_type, stack_base, stack):
     caller, handler, frame = unwind_guest_function(current, site, stack_base=stack_base, stack=stack)
     if not current.rsp < caller.rsp <= stack_base + len(stack):
         raise ValueError("Caller context is outside the owned stack snapshot")
-    if not flags & 8 and xmm != caller.xmm:
+    if not flags & 8 and caller.xmm_slots:
         raise ValueError("Virtual unwind needs AMD64 floating-point state")
     result = bytearray(raw)
     for reg, value in caller.registers.items():
@@ -71,6 +77,11 @@ def virtual_unwind_snapshot(raw, site, *, handler_type, stack_base, stack):
         result[416 + 16 * reg:432 + 16 * reg] = value
     struct.pack_into("<Q", result, 152, caller.rsp)
     struct.pack_into("<Q", result, 248, caller.rip)
+    if context_pointers is not None:
+        for register, address in caller.xmm_slots.items():
+            struct.pack_into("<Q", context_pointers, 8 * register, address)
+        for register, address in caller.integer_slots.items():
+            struct.pack_into("<Q", context_pointers, 8 * (16 + register), address)
     if handler and handler.handler_flags & handler_type:
         return result, site.image_base + handler.handler_rva, site.image_base + handler.handler_data_rva, frame
     return result, 0, 0, frame
@@ -108,11 +119,17 @@ def search_fault(record, current, locate, invoke, *, stack_base, stack):
     return None
 
 
-def unwind_to(record, frames, target, invoke):
-    """Invoke termination handlers above a validated target frame."""
-    if not 0 <= target <= len(frames):
+def unwind_to(record, frames, target, invoke, *, target_pc=0):
+    """Notify owned termination frames. A None target represents exit unwind."""
+    if (target is None and target_pc) or (target is not None and (
+            not 0 <= target < len(frames) or not 0 < target_pc <= MAX_ADDRESS)):
         raise ValueError("Invalid handler unwind target")
-    unwind = replace(record, flags=record.flags | UNWINDING)
-    for frame in frames[:target]:
-        if frame.handler and frame.handler.handler_flags & TERMINATION_HANDLER and invoke(frame, unwind) != 1:
-            raise ValueError("Invalid or unsupported Win64 unwind disposition")
+    if record.flags & ~NONCONTINUABLE:
+        raise ValueError("Expected a search-phase exception record")
+    end = len(frames) if target is None else target + 1
+    for index, frame in enumerate(frames[:end]):
+        if frame.handler and frame.handler.handler_flags & TERMINATION_HANDLER:
+            phase = EXIT_UNWIND if target is None else TARGET_UNWIND if index == target else 0
+            unwind = replace(record, flags=record.flags | UNWINDING | phase)
+            if invoke(frame, unwind, target_pc) != 1:
+                raise ValueError("Invalid or unsupported Win64 unwind disposition")

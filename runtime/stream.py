@@ -1,4 +1,6 @@
-"""Bounded, read-only host backend for raw and zlib storage requests."""
+"""Bounded read-only storage, with an optional GDeflate host codec."""
+import ctypes
+from functools import lru_cache
 import os
 from pathlib import Path
 import stat
@@ -35,7 +37,7 @@ def read_file_at(source, offset, size):
 
 def read_request(source: Path | ReadAtSource, offset: int, stored_size: int, decoded_size: int, codec: str) -> bytes:
     """Return a complete payload or fail without publishing partial output."""
-    if codec not in ("raw", "zlib"):
+    if codec not in ("raw", "zlib", "gdeflate"):
         raise StreamError(f"Unsupported storage codec: {codec}")
     if not 0 <= offset <= (1 << 63) - 1 or not (
         0 <= stored_size <= MAX_REQUEST and 0 <= decoded_size <= MAX_REQUEST
@@ -56,6 +58,8 @@ def read_request(source: Path | ReadAtSource, offset: int, stored_size: int, dec
         raise StreamError("Short storage read")
     if codec == "raw":
         return payload
+    if codec == "gdeflate":
+        return inflate_gdeflate(payload, decoded_size)
     return inflate_exact(payload, decoded_size)
 
 
@@ -72,3 +76,46 @@ def inflate_exact(payload, decoded_size, *, raw=False):
     if not decoder.eof or decoder.unused_data or decoder.unconsumed_tail:
         raise StreamError("Request must contain exactly one complete zlib stream")
     return decoded
+
+
+@lru_cache(maxsize=1)
+def _gdeflate_decoder(library):
+    decoder = ctypes.CDLL(str(library)).riko_gdeflate_decode
+    decoder.argtypes = (ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t)
+    decoder.restype = ctypes.c_int
+    return decoder
+
+
+def require_gdeflate():
+    library = os.environ.get("RIKO_GDEFLATE_LIBRARY")
+    if not library or not Path(library).is_absolute():
+        raise StreamError("GDeflate requires an explicit absolute host codec path")
+    try:
+        return _gdeflate_decoder(Path(library).resolve(strict=True))
+    except (OSError, AttributeError) as exc:
+        raise StreamError(f"GDeflate host codec is unavailable: {exc}") from exc
+
+
+def inflate_gdeflate(payload, decoded_size):
+    if not 0 < len(payload) <= MAX_REQUEST or not 0 < decoded_size <= MAX_REQUEST:
+        raise StreamError("GDeflate request exceeds the host limit")
+    decoder = require_gdeflate()
+    output = ctypes.create_string_buffer(decoded_size)
+    status = decoder(payload, len(payload), output, decoded_size)
+    if status == 2:
+        raise MemoryError("GDeflate decoder allocation failed")
+    if status:
+        raise StreamError("Malformed GDeflate stream or decoded size mismatch")
+    return output.raw
+
+
+def gdeflate_size(payload):
+    if len(payload) < 12 or payload[:2] != b"\x04\xfb":
+        raise StreamError("Invalid GDeflate header")
+    count = int.from_bytes(payload[2:4], "little")
+    options = int.from_bytes(payload[4:8], "little")
+    tail = options >> 2
+    size = (count - 1) * 65536 + (tail or 65536)
+    if not count or options & 3 != 1 or tail >= 65536 or not 0 < size <= MAX_REQUEST:
+        raise StreamError("Invalid GDeflate decoded size")
+    return size

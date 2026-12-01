@@ -7,6 +7,9 @@ from .stream import MAX_REQUEST
 DUPLICATE_ASSET_CALL = 0x102
 FILE_API = "api-ms-win-core-file-l1-1-0.dll"
 HANDLE_API = "api-ms-win-core-handle-l1-1-0.dll"
+CREATE_FILE2 = ("api-ms-win-core-file-l1-2-0.dll", "CreateFile2")
+CREATE_FILE2_CALL = 197
+CREATE_FILE2_PARAMS = struct.Struct("<IIIIQQ")
 INVALID_HANDLE = (1 << 64) - 1
 GENERIC_READ = 0x80000000
 FILE_SHARE_READ = 1
@@ -22,14 +25,20 @@ ERROR_INVALID_PARAMETER = 87
 
 
 class FileCalls:
-    def __init__(self, assets, memory, base, set_error, *, read_only=()):
+    def __init__(self, assets, memory, base, set_error, *, read_only=(), writable=()):
         self.assets = assets
         self.memory = memoryview(memory)
         if self.memory.readonly or not self.memory.c_contiguous or self.memory.itemsize != 1:
             raise TypeError("Expected writable guest bytes")
         self.memory = self.memory.cast("B")
         self.base = base
-        self.readable = [(base, self.memory.toreadonly())]
+        self.writable = [(base, self.memory)]
+        for address, region in writable:
+            view = memoryview(region)
+            if not address or view.readonly or not view.c_contiguous or view.itemsize != 1:
+                raise TypeError("Expected a writable guest byte region")
+            self.writable.append((address, view.cast("B")))
+        self.readable = [(address, view.toreadonly()) for address, view in self.writable]
         for address, region in read_only:
             view = memoryview(region)
             if not address or not view.c_contiguous or view.itemsize != 1:
@@ -42,15 +51,17 @@ class FileCalls:
             (FILE_API, "GetFileSizeEx"): self.file_size,
             (FILE_API, "SetFilePointerEx"): self.seek,
             (HANDLE_API, "CloseHandle"): self.close,
+            CREATE_FILE2: self.create_file2,
         }
 
     def _span(self, address, size):
-        offset = address - self.base
-        if not address or not 0 <= offset <= len(self.memory) or not 0 <= size <= len(self.memory) - offset:
-            raise ValueError("File call pointer is outside guest memory")
-        return self.memory[offset:offset + size]
+        for base, region in self.writable:
+            offset = address - base
+            if address and 0 <= offset <= len(region) and 0 <= size <= len(region) - offset:
+                return region[offset:offset + size]
+        raise ValueError("File call pointer is outside guest memory")
 
-    def _path(self, address):
+    def read_path(self, address):
         for base, region in self.readable:
             offset = address - base
             if not address or not 0 <= offset <= len(region) - 2:
@@ -83,9 +94,25 @@ class FileCalls:
             self.set_error(ERROR_NOT_SUPPORTED)
         else:
             try:
-                return self.assets.open(self._path(filename))
+                return self.assets.open(self.read_path(filename))
             except (ValueError, OSError) as exc:
                 self._failure(exc)
+        return INVALID_HANDLE
+
+    def create_file2(self, filename, access, share, disposition, parameters):
+        if not parameters:
+            return self.create_file(filename, access, share, 0, disposition, FILE_ATTRIBUTE_NORMAL, 0)
+        for base, region in self.readable:
+            offset = parameters - base
+            if 0 <= offset <= len(region) - CREATE_FILE2_PARAMS.size:
+                size, attributes, flags, qos, security, template = CREATE_FILE2_PARAMS.unpack_from(region, offset)
+                if size != CREATE_FILE2_PARAMS.size:
+                    break
+                if attributes & ~FILE_ATTRIBUTE_NORMAL or flags & ~FILE_FLAG_SEQUENTIAL_SCAN or qos:
+                    self.set_error(ERROR_NOT_SUPPORTED)
+                    return INVALID_HANDLE
+                return self.create_file(filename, access, share, security, disposition, attributes | flags, template)
+        self.set_error(ERROR_INVALID_PARAMETER)
         return INVALID_HANDLE
 
     def read_file(self, handle, buffer, count, completed, overlapped):

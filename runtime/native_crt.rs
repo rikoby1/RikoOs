@@ -1,6 +1,7 @@
 //! Native UCRT startup and allocator subset.
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use super::{native_thread, native_win32};
 
@@ -18,21 +19,41 @@ thread_local! {
     static ERRNO: Cell<i32> = const { Cell::new(0) };
     static IMAGES: RefCell<Vec<ImageRanges>> = const { RefCell::new(Vec::new()) };
     static EXIT_TABLES: RefCell<Option<HashMap<usize, Vec<usize>>>> = const { RefCell::new(None) };
-    static NORMAL_EXIT: RefCell<Option<NormalExit>> = const { RefCell::new(None) };
+    static NORMAL_EXIT: RefCell<Option<ExitQueue>> = const { RefCell::new(None) };
     static INVALID_TABLE: Cell<bool> = const { Cell::new(false) };
+    static STREAM_CLEANUP: Cell<Option<StreamCleanup>> = const { Cell::new(None) };
+}
+
+pub type StreamCleanup = extern "C" fn() -> i32;
+type ExitQueue = Arc<Mutex<NormalExit>>;
+
+pub fn with_stream_cleanup(cleanup: StreamCleanup, run: impl FnOnce() -> u32) -> u32 {
+    with_optional_stream_cleanup(Some(cleanup), run)
+}
+
+fn with_optional_stream_cleanup(cleanup: Option<StreamCleanup>, run: impl FnOnce() -> u32) -> u32 {
+    struct RestoreStreams(Option<StreamCleanup>);
+    impl Drop for RestoreStreams {
+        fn drop(&mut self) {
+            STREAM_CLEANUP.with(|active| active.set(self.0));
+        }
+    }
+    let _restore = RestoreStreams(STREAM_CLEANUP.with(|active| active.replace(cleanup)));
+    run()
 }
 
 #[derive(Default)]
 struct NormalExit {
     queued: Vec<usize>,
     total: usize,
+    draining: bool,
 }
 
 struct Restore(
     Vec<ImageRanges>,
     bool,
     Option<HashMap<usize, Vec<usize>>>,
-    Option<NormalExit>,
+    Option<ExitQueue>,
 );
 
 impl Drop for Restore {
@@ -49,13 +70,37 @@ pub fn with_images(images: Vec<ImageRanges>, run: impl FnOnce() -> u32) -> u32 {
         IMAGES.with(|active| active.replace(images)),
         INVALID_TABLE.with(|fault| fault.replace(false)),
         EXIT_TABLES.with(|tables| tables.replace(Some(HashMap::new()))),
-        NORMAL_EXIT.with(|exit| exit.replace(Some(NormalExit::default()))),
+        NORMAL_EXIT.with(|exit| exit.replace(Some(Arc::default()))),
     );
     let result = run();
     if INVALID_TABLE.with(Cell::get) {
         0x8007_0057
     } else {
         result
+    }
+}
+
+pub(super) fn image_ranges() -> Vec<ImageRanges> {
+    IMAGES.with(|images| images.borrow().clone())
+}
+
+pub(super) fn attach_worker(run: impl FnOnce() -> u32 + Send) -> impl FnOnce() -> u32 + Send {
+    let images = image_ranges();
+    let queue = NORMAL_EXIT.with(|active| active.borrow().clone());
+    let cleanup = STREAM_CLEANUP.with(Cell::get);
+    move || {
+        struct RestoreWorker(Vec<ImageRanges>, Option<ExitQueue>);
+        impl Drop for RestoreWorker {
+            fn drop(&mut self) {
+                IMAGES.with(|images| images.replace(std::mem::take(&mut self.0)));
+                NORMAL_EXIT.with(|exit| exit.replace(self.1.take()));
+            }
+        }
+        let _restore = RestoreWorker(
+            IMAGES.with(|active| active.replace(images)),
+            NORMAL_EXIT.with(|active| active.replace(queue)),
+        );
+        with_optional_stream_cleanup(cleanup, run)
     }
 }
 
@@ -82,7 +127,7 @@ extern "win64" fn errno() -> *mut i32 {
     ERRNO.with(Cell::as_ptr)
 }
 
-fn allocate(size: usize, zeroed: bool) -> usize {
+pub(super) fn allocate(size: usize, zeroed: bool) -> usize {
     let address = native_thread::allocate_crt(size, zeroed);
     if address == 0 {
         set_errno(ENOMEM);
@@ -256,10 +301,11 @@ extern "win64" fn crt_atexit(callback: usize) -> i32 {
         return -1;
     }
     NORMAL_EXIT.with(|exit| {
-        let mut scope = exit.borrow_mut();
-        let Some(exit) = scope.as_mut() else {
+        let scope = exit.borrow();
+        let Some(exit) = scope.as_ref() else {
             return -1;
         };
+        let mut exit = exit.lock().unwrap();
         if exit.total == MAX_INITIALIZERS || exit.queued.try_reserve(1).is_err() {
             return -1;
         }
@@ -270,15 +316,35 @@ extern "win64" fn crt_atexit(callback: usize) -> i32 {
 }
 
 pub fn run_normal_exit() {
+    let Some(exit) = NORMAL_EXIT.with(|scope| scope.borrow().clone()) else {
+        return;
+    };
+    if std::mem::replace(&mut exit.lock().unwrap().draining, true) {
+        return;
+    }
     loop {
-        let next = NORMAL_EXIT.with(|exit| exit.borrow_mut().as_mut()?.queued.pop());
+        let next = exit.lock().unwrap().queued.pop();
         let Some(address) = next else {
-            NORMAL_EXIT.with(|exit| exit.replace(None));
+            if let Some(cleanup) = STREAM_CLEANUP.with(Cell::get) {
+                let result = cleanup();
+                if result != 0 {
+                    set_errno(result);
+                }
+            }
+            exit.lock().unwrap().draining = false;
             return;
         };
         let callback: extern "win64" fn() = unsafe { std::mem::transmute(address) };
         callback();
     }
+}
+
+extern "win64" fn scoped_cexit() {
+    if NORMAL_EXIT.with(|scope| scope.borrow().is_none()) {
+        set_errno(EINVAL);
+        return;
+    }
+    run_normal_exit();
 }
 
 extern "win64" fn guest_set_errno(value: i32) -> i32 {
@@ -300,6 +366,7 @@ pub fn address(id: u32) -> usize {
         86 => execute_onexit_table as extern "win64" fn(usize) -> i32 as usize,
         157 => crt_atexit as extern "win64" fn(usize) -> i32 as usize,
         158 => guest_set_errno as extern "win64" fn(i32) -> i32 as usize,
+        224 => scoped_cexit as extern "win64" fn() as usize,
         _ => 0,
     }
 }

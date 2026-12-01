@@ -85,14 +85,56 @@ impl StaticTls {
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use std::cell::RefCell;
     use std::io;
     use std::os::raw::c_long;
+    use std::sync::Arc;
 
     use super::StaticTls;
 
     const SYS_ARCH_PRCTL: c_long = 158;
     const ARCH_SET_GS: c_long = 0x1001;
     const ARCH_GET_GS: c_long = 0x1004;
+
+    pub(super) struct Template {
+        pub bytes: Vec<u8>,
+        pub slot: usize,
+        pub alignment: usize,
+    }
+
+    type Templates = Arc<[Template]>;
+
+    thread_local! {
+        static ACTIVE: RefCell<Option<Templates>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn run_with_templates(templates: Templates, run: impl FnOnce() -> u32) -> u32 {
+        let mut tls = StaticTls::new();
+        for input in templates.iter() {
+            if tls.install(&input.bytes, input.slot, input.alignment).is_none() {
+                return 0x8007_0057;
+            }
+        }
+        struct RestoreTemplates(Option<Templates>);
+        impl Drop for RestoreTemplates {
+            fn drop(&mut self) {
+                ACTIVE.with(|active| active.replace(self.0.take()));
+            }
+        }
+        let _restore = RestoreTemplates(ACTIVE.with(|active| active.replace(Some(templates))));
+        with_gs(tls, run).unwrap_or_else(|error| {
+            let errno = error.raw_os_error().filter(|value| (1..=65535).contains(value));
+            errno.map_or(0x8000_4005, |value| 0x8007_0000 | value as u32)
+        })
+    }
+
+    pub(super) fn attach_worker(run: impl FnOnce() -> u32 + Send) -> impl FnOnce() -> u32 + Send {
+        let templates = ACTIVE.with(|active| active.borrow().clone());
+        move || match templates {
+            Some(templates) => run_with_templates(templates, run),
+            None => run(),
+        }
+    }
 
     extern "C" {
         fn syscall(number: c_long, ...) -> c_long;
@@ -167,22 +209,24 @@ pub struct TlsInput {
 /// All input templates must be readable for their indicated size.
 #[cfg(target_os = "linux")]
 pub unsafe fn execute(inputs: &[TlsInput], run: impl FnOnce() -> u32) -> u32 {
-    let mut tls = StaticTls::new();
+    let mut templates = Vec::with_capacity(inputs.len());
+    let mut remaining = MAX_TEMPLATE;
     for input in inputs {
-        if input.template.is_null() || input.size > MAX_TEMPLATE {
+        if input.template.is_null() || input.size.max(1) > remaining {
             return 0x8007_0057;
         }
         let bytes = unsafe { std::slice::from_raw_parts(input.template, input.size) };
-        if tls.install(bytes, input.slot, input.alignment).is_none() {
-            return 0x8007_0057;
-        }
+        remaining -= input.size.max(1);
+        templates.push(linux::Template { bytes: bytes.to_vec(), slot: input.slot, alignment: input.alignment });
     }
-    linux::with_gs(tls, run).unwrap_or_else(|error| {
-        let errno = error
-            .raw_os_error()
-            .filter(|value| (1..=65535).contains(value));
-        errno.map_or(0x8000_4005, |value| 0x8007_0000 | value as u32)
-    })
+    linux::run_with_templates(templates.into(), run)
+}
+
+pub(super) fn attach_worker(run: impl FnOnce() -> u32 + Send) -> impl FnOnce() -> u32 + Send {
+    #[cfg(target_os = "linux")]
+    return linux::attach_worker(run);
+    #[cfg(not(target_os = "linux"))]
+    run
 }
 
 pub fn probe() -> bool {

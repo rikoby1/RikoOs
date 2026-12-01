@@ -10,6 +10,11 @@ BITWISE_SOP2 = {
     0x87000000: "{lhs} & {rhs}",  # S_AND_B32
     0x88000000: "{lhs} | {rhs}",  # S_OR_B32
     0x89000000: "{lhs} ^ {rhs}",  # S_XOR_B32
+    0x8a000000: "{lhs} & ~({rhs})",  # S_ANDN2_B32
+    0x8b000000: "{lhs} | ~({rhs})",  # S_ORN2_B32
+    0x8c000000: "~({lhs} & {rhs})",  # S_NAND_B32
+    0x8d000000: "~({lhs} | {rhs})",  # S_NOR_B32
+    0x8e000000: "~({lhs} ^ {rhs})",  # S_XNOR_B32
     0x8f000000: "{lhs} << ({rhs} & 31u)",  # S_LSHL_B32
     0x90000000: "{lhs} >> ({rhs} & 31u)",  # S_LSHR_B32
     0x91000000: "uint(int({lhs}) >> ({rhs} & 31u))",  # S_ASHR_I32

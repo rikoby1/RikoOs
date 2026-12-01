@@ -1,11 +1,15 @@
 """Explicit bindings and selected host implementations for a synthetic x64 guest."""
 from dataclasses import dataclass
+from itertools import chain
 import os
+import secrets
 import struct
 import threading
 import time
 
 from .pe_image import Import
+
+DEFAULT_AMD64_COOKIE = 0x2B992DDFA232
 
 
 @dataclass(frozen=True)
@@ -70,6 +74,39 @@ def install_tls(mapped, tls, slot):
     initial = bytes(mapped[start:end]) + bytes(tls.zero_fill)
     struct.pack_into("<I", mapped, tls.index_rva, slot)
     return initial
+
+
+def security_cookie_rva(image):
+    config = image.load_config
+    if not config or config.security_cookie_rva is None:
+        return None
+    rva = config.security_cookie_rva
+    writable = any(section.flags & 0x80000000 and not section.flags & 0x20000000
+                   and section.rva <= rva <= section.rva + section.virtual_size - 8
+                   for section in image.sections)
+    if not writable or rva % 8 or not 0 <= rva <= image.size - 8:
+        raise ValueError("Invalid PE security cookie destination")
+    iat_targets = (item.iat_rva for item in chain(image.imports, image.delay_imports))
+    targets = chain(image.relocations, iat_targets)
+    if any(rva - 7 <= target < rva + 8 for target in targets):
+        raise ValueError("PE security cookie overlaps relocation or IAT data")
+    if image.tls:
+        tls = image.tls
+        if rva - 3 <= tls.index_rva < rva + 8 or (
+                tls.template_rva is not None and tls.template_size
+                and tls.template_rva < rva + 8 and rva < tls.template_rva + tls.template_size):
+            raise ValueError("PE security cookie overlaps TLS metadata")
+    return rva
+
+
+def install_security_cookie(mapped, rva):
+    """Seed the mapped AMD64 /GS cookie before entering any guest initializer."""
+    if type(mapped) is not bytearray or rva % 8 or not 0 <= rva <= len(mapped) - 8:
+        raise ValueError("Invalid mapped PE cookie destination")
+    value = secrets.randbits(48)
+    while value in (0, DEFAULT_AMD64_COOKIE):
+        value = secrets.randbits(48)
+    struct.pack_into("<Q", mapped, rva, value)
 
 
 class SystemCalls:

@@ -1,0 +1,8 @@
+LIBRARY kernel32.dll
+EXPORTS
+    CreateFileW
+    ReadFile
+    GetFileSizeEx
+    SetFilePointerEx
+    CloseHandle
+    GetLastError

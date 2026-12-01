@@ -202,3 +202,17 @@ class AssetFiles:
             del self._files[handle]
             cursor.asset.handles -= 1
             self._close_unused(cursor.asset)
+
+    def close_all(self):
+        """Release all handles in this session after guest calls have stopped."""
+        with self._lock:
+            handles = tuple(self._files)
+        first_error = None
+        for handle in handles:
+            try:
+                self.close(handle)
+            except OSError as error:
+                if first_error is None:
+                    first_error = error
+        if first_error is not None:
+            raise first_error

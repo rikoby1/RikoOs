@@ -12,7 +12,8 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parent
-BUILD = Path(os.environ.get("RIKO_GPU_BUILD_DIR", ROOT / "build" / "compiled")).resolve()
+BUILD_PLATFORM = "windows" if sys.platform == "win32" else sys.platform
+BUILD = Path(os.environ.get("RIKO_GPU_BUILD_DIR", ROOT / "build" / f"compiled-{BUILD_PLATFORM}")).resolve()
 
 
 def cmake():
@@ -26,7 +27,7 @@ def cmake():
     raise RuntimeError("CMake 3.20+ is required")
 
 
-def build():
+def build(*, stdout=None, directory=BUILD, configure=()):
     tool = cmake()
     environment = os.environ.copy()
     generator = []
@@ -46,11 +47,11 @@ def build():
             ninja = setup.parents[3] / "Common7/IDE/CommonExtensions/Microsoft/CMake/Ninja/ninja.exe"
             if ninja.exists():
                 generator = ["-G", "Ninja", f"-DCMAKE_MAKE_PROGRAM={ninja}"]
-    subprocess.run([tool, "-S", ROOT, "-B", BUILD, *generator, "-DCMAKE_BUILD_TYPE=Release"],
-                   env=environment, check=True)
-    subprocess.run([tool, "--build", BUILD, "--config", "Release"], env=environment, check=True)
+    subprocess.run([tool, "-S", ROOT, "-B", directory, *generator, "-DCMAKE_BUILD_TYPE=Release", *configure],
+                   env=environment, check=True, stdout=stdout)
+    subprocess.run([tool, "--build", directory, "--config", "Release"], env=environment, check=True, stdout=stdout)
     filename = "rikogpu.exe" if os.name == "nt" else "rikogpu"
-    for path in (BUILD / filename, BUILD / "Release" / filename):
+    for path in (directory / filename, directory / "Release" / filename):
         if path.is_file():
             return path
     raise FileNotFoundError(filename)

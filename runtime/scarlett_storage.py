@@ -52,11 +52,11 @@ class StorageQueue:
         self.commands = deque()
         self.first_error = None
 
-    def enqueue_request(self, record: bytes):
+    def enqueue_request(self, record: bytes, *, bound_write=None):
         self._check_capacity()
         if len(record) != REQUEST.size:
             raise ValueError("Scarlett storage request must be 0x48 bytes")
-        self.commands.append(self._prepare(REQUEST.unpack(record)))
+        self.commands.append(self._prepare(REQUEST.unpack(record), bound_write))
 
     def cancel_requests_with_tag(self, mask, value):
         """Retire matching prepared reads that have not begun execution."""
@@ -88,7 +88,7 @@ class StorageQueue:
                 if result[0] != S_OK and self.first_error is None:
                     self.first_error = result
 
-    def _prepare(self, request):
+    def _prepare(self, request, bound_write):
         options, destination, page_offset, capacity, source, offset, size, intermediate, tag, _ = request
         to_pages = bool(options & PAGE_DESTINATION)
         compressed = bool(options & ZLIB)
@@ -110,6 +110,8 @@ class StorageQueue:
                 write = self.pages.bind_write(destination, page_offset & (PAGE_SIZE - 1), decoded_size)
             except ValueError as exc:
                 return E_INVALIDARG, str(exc)
+        elif bound_write is not None:
+            write = bound_write
         else:
             target = self.buffers.get(destination)
             if target is None:

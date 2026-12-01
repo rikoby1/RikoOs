@@ -71,3 +71,25 @@ class FileCallTests(unittest.TestCase):
         self.assertEqual(self.errors[-1], ERROR_INVALID_PARAMETER)
         self.assertEqual(fs.read_file(handle, self.base + 128, 1, self.base + 64, 0), 1)
         self.assertEqual(self.memory[128], ord("s"))
+
+    def test_create_file2_checks_extended_options_before_open(self):
+        def open_with(parameters, access=GENERIC_READ):
+            return self.fs.create_file2(self.base, access, FILE_SHARE_READ, OPEN_EXISTING, parameters)
+
+        handle = open_with(0)
+        self.assertNotEqual(handle, INVALID_HANDLE)
+        self.assertEqual(self.fs.close(handle), 1)
+        for parameters, size, attributes, flags, qos, security, template, access, error in (
+            (240, 32, 0, 0, 0, 0, 0, GENERIC_READ, ERROR_INVALID_PARAMETER),
+            (64, 24, 0, 0, 0, 0, 0, GENERIC_READ, ERROR_INVALID_PARAMETER),
+            (64, 32, 0, 0x40000000, 0, 0, 0, GENERIC_READ, ERROR_NOT_SUPPORTED),
+            (64, 32, 0x100, 0, 0, 0, 0, GENERIC_READ, ERROR_NOT_SUPPORTED),
+            (64, 32, 0, 0, 1, 0, 0, GENERIC_READ, ERROR_NOT_SUPPORTED),
+            (64, 32, 0, 0, 0, 1, 0, GENERIC_READ, ERROR_NOT_SUPPORTED),
+            (64, 32, 0, 0, 0, 0, 1, GENERIC_READ, ERROR_NOT_SUPPORTED),
+            (64, 32, 0, 0, 0, 0, 0, 0x40000000, ERROR_ACCESS_DENIED),
+        ):
+            with self.subTest(parameters=parameters, size=size, flags=flags, error=error):
+                struct.pack_into("<IIIIQQ", self.memory, 64, size, attributes, flags, qos, security, template)
+                self.assertEqual(open_with(self.base + parameters, access), INVALID_HANDLE)
+                self.assertEqual(self.errors[-1], error)

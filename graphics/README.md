@@ -2,7 +2,7 @@
 
 Derleme `spirv-val` ile Vulkan 1.1 shader doğrulaması çalıştırır. Yükleme sırasında SPIR-V başlığı sürücüye geçilmeden kontrol edilir. Image ve buffer ayırmaları, seçilen fiziksel GPU ve bellek yığını için kapasiteyi ve sürücü destekliyorsa güncel VK_EXT_memory_budget tahminini kontrol eder. Bu denetim sürücünün ayırma sonucuna ek olarak çalışır.
 
-`python graphics/check.py` proje kökünden CMake ile C++17 programını ve üç GLSL modülünü artımlı derler. Vulkan 1.1, glslc, CMake 3.20+, bir C++ derleyicisi ve varsayılan modda Khronos validation katmanı gerekir. Windows'ta kurulu Visual Studio Build Tools, SDK ve Ninja otomatik aranır. Çıktı `graphics/build/compiled/results.json` dosyasına yazılır. Fiziksel Linux koşusunu donanım raporuyla birlikte etiketlemek gerekir.
+`python graphics/check.py` proje kökünden CMake ile C++17 programını ve üç GLSL modülünü artımlı derler. Vulkan 1.1, glslc, CMake 3.20+, bir C++ derleyicisi ve varsayılan modda Khronos validation katmanı gerekir. Windows'ta kurulu Visual Studio Build Tools, SDK ve Ninja otomatik aranır. Çıktı `graphics/build/compiled-windows/results.json` (Windows) / `graphics/build/compiled-linux/results.json` (Linux, WSL) dosyasına yazılır. Fiziksel Linux koşusunu donanım raporuyla birlikte etiketlemek gerekir.
 
 `--gpu 1` yalnızca numarası verilen fiziksel aygıtı sınar. Numaralar sürücüye ve oturuma göre değişebilir. `--no-validation` katmanı kapatır. `--output DOSYA` farklı bir sonuç dosyası seçer. Eksik shader, aygıt, katman, bozuk piksel, aktarım uyuşmazlığı veya zaman aşımında komut başarısız olur.
 

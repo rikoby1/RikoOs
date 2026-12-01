@@ -1,9 +1,13 @@
 """Page permissions for mapped x86-64 PE fixtures."""
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import ctypes
+from graphlib import CycleError, TopologicalSorter
 from itertools import groupby
 import mmap
 import os
+
+from .guest import patch_image, resolve_imports
+from .module_calls import LoadedModule, MAX_DYNAMIC_MODULES
 
 READ = 1
 WRITE = 2
@@ -119,3 +123,51 @@ def load_fixture(image, mapped, prepare):
             protect(offset, size, flags)
         flush()
         yield address
+
+
+@contextmanager
+def load_fixture_libraries(libraries):
+    """Bind and seal an explicit set of owned synthetic DLL images without calling guest code."""
+    images = {name.casefold(): (image, mapped) for name, image, mapped in libraries}
+    if len(images) != len(libraries) or len(images) > MAX_DYNAMIC_MODULES:
+        raise ValueError("Duplicate or oversized fixture library set")
+
+    dependencies, targets = {}, {}
+    for name, (image, mapped) in images.items():
+        if type(mapped) is not bytearray or len(mapped) != image.size or not image.size:
+            raise ValueError(f"Invalid fixture image for {name}")
+        if image.delay_imports:
+            raise ValueError(f"Unsupported delayed fixture imports in {name}")
+        exports = {}
+        for item in image.imports:
+            provider = item.dll.casefold()
+            symbol = item.symbol if item.symbol is not None else item.ordinal
+            if provider not in images:
+                raise ValueError(f"Fixture dependency {provider} required by {name} is unregistered")
+            target = (images[provider][0].exports or {}).get(symbol)
+            if target is None or target.rva is None:
+                raise ValueError(f"Fixture dependency {provider}!{symbol} required by {name} has no direct export")
+            check_code_targets(images[provider][0], target.rva)
+            exports[provider, symbol] = target.rva
+        dependencies[name] = tuple(dict.fromkeys(provider for provider, _ in exports))
+        targets[name] = exports
+
+    try:
+        order = tuple(TopologicalSorter(dependencies).static_order())
+    except CycleError as error:
+        raise ValueError("Cyclic fixture imports") from error
+
+    bases, loaded = {}, []
+    with ExitStack() as stack:
+        for name in order:
+            image, mapped = images[name]
+            mapped = mapped.copy()
+            exports = {(provider, symbol): bases[provider] + rva
+                       for (provider, symbol), rva in targets[name].items()}
+            bindings = resolve_imports(image.imports, exports)
+            base = stack.enter_context(load_fixture(
+                image, mapped, lambda address: patch_image(mapped, image, address, bindings),
+            ))
+            bases[name] = base
+            loaded.append(LoadedModule(name, base, image, dependencies=dependencies[name]))
+        yield tuple(loaded)

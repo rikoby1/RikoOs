@@ -27,8 +27,8 @@ class SnapshotFaultTests(unittest.TestCase):
         def locate(pc):
             return FrameSite(0x2000, sites[pc], lambda at, size: image[at:at + size], lambda *_: None)
 
-        def invoke(frame, record):
-            calls.append((frame.context.rip, record.flags))
+        def invoke(frame, record, target_pc=0):
+            calls.append((frame.context.rip, record.flags, target_pc))
             return 0 if frame.context.rip == 0x2030 else 1
 
         initial = Caller(0x2010, 0x1000, {})
@@ -37,10 +37,13 @@ class SnapshotFaultTests(unittest.TestCase):
         calls = []
         chosen = search_fault(record, initial, locate, invoke, stack_base=0x1000, stack=stack)
         self.assertEqual(chosen.context.rip, 0x2030)
-        self.assertEqual(calls, [(0x2010, 0), (0x2030, 0)])
+        self.assertEqual(calls, [(0x2010, 0, 0), (0x2030, 0, 0)])
         frames = walk_guest_stack(initial, locate, stack_base=0x1000, stack=stack)
         calls.clear()
-        unwind_to(record, frames, len(frames), invoke)
-        self.assertEqual(calls, [(0x2010, 2)])
+        unwind_to(record, frames, None, invoke)
+        unwind_to(record, frames, 0, invoke, target_pc=0x2012)
+        self.assertEqual(calls, [(0x2010, 6, 0), (0x2010, 0x22, 0x2012)])
+        with self.assertRaisesRegex(ValueError, "unwind target"):
+            unwind_to(record, frames, len(frames), invoke, target_pc=0x2012)
         with self.assertRaisesRegex(ValueError, "search disposition"):
             search_fault(replace(record, flags=1), initial, locate, invoke, stack_base=0x1000, stack=stack)

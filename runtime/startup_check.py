@@ -7,7 +7,7 @@ import struct
 
 from .amd64_unwind import (EXCEPTION_HANDLER, RUNTIME_FUNCTION_BYTES, TERMINATION_HANDLER,
                            resolve_unwind_chain)
-from .guest import install_tls, patch_image
+from .guest import install_tls, patch_image, security_cookie_rva
 from .import_inventory import category
 from .native_exports import FIXTURE_ONLY_IMPORTS, KNOWN_NATIVE_IMPORTS
 from .native_image import check_code_targets, page_permissions
@@ -51,8 +51,12 @@ def summarize_startup(image, *, details=False):
         blockers.append("Lazy delay imports are unavailable")
     if image.unwind_entries:
         blockers.append("Windows AMD64 unwind dispatch is unavailable")
-    if image.load_config and image.load_config.guard_flags:
-        blockers.append("Load configuration guard flags require validation")
+    if image.load_config and (image.load_config.guard_flags or image.load_config.guard_targets_present):
+        blockers.append("Load configuration guard features are unsupported")
+    try:
+        security_cookie_rva(image)
+    except ValueError as exc:
+        blockers.append(str(exc))
     report = {
         "mode": "read_only",
         "image_bytes": image.size,
